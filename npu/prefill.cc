@@ -1,4 +1,4 @@
-// LFM3 prompt processing: 128 tokens at once on 32 cores, for longer prompts than prompt.cc. The NPU computes the matrix products, the gate
+// Prompt processing: 128 tokens at once on 32 cores, for longer prompts than prompt.cc. The NPU computes the matrix products, the gate
 // of the feed-forward block and the attention. Everything that a step needs or returns is in the memory of the host.
 // The lower core of a pair (`second` = 0) computes tokens 0 to 63, the upper one tokens 64 to 127, both in 4 sets of 16.
 // A step starts with a piece that holds its plan.
@@ -136,18 +136,29 @@ NOINLINE void attend(const int32 *q, const int32 *k, const int32 *v, float *out,
     }
   }
 }
-INLINE D inverse(const F &x) {
-  D q = split(acc(aie::sub(aie::broadcast<int32, 32>(0x7ef311c7), x.cast_to<int32>()).cast_to<float>()));
-  const D y = split(acc(x));
-  for (int i = 0; i < 3; i++) {
-    A u = acc(aie::broadcast<float, 32>(2.0f));
-    const D t = split(mul(y, q));
-    u = aie::sub(u, t.hi);
-    u = aie::sub(u, t.lo);
-    q = split(mul(q, split(u)));
+#ifdef MODEL_QWEN3
+// Without gates. to = from * f for the 128 numbers of 4 tokens
+NOINLINE void scale(float *to, const float *from, int step, const D &f) {
+  for (int i = 0; i < 16; i++) chess_prepare_for_pipelining {
+    aie::store_v(to, mul(split(load(from)), f).to_vector<float>());
+    to += 64;
+    from += step;
   }
-  return q;
 }
+INLINE float *tokens(float *out, int t) { return out + t / 2 * 1024 + t % 2 * 32; }
+NOINLINE void finish(float *out, const float *sums) {              // out /= sums for 32 tokens
+  for (int t = 0; t < 8; t++, sums += 32) scale(tokens(out, t), tokens(out, t), 64, inverse(aie::load_v<32>(sums)));
+}
+// The first token has most of the weight, but small values. In bfp16, both would spoil the numbers of the 7 tokens behind it. So the
+// host computes its weights: out = weight * value, sums = weight - 1. In the pieces of keys and values, it is a token with the weight 1 and
+// the values 0. weights: [8 of 4 tokens][4 tokens][8 times the same number], values: [16 of 8 numbers][4 times]
+NOINLINE void start(float *out, float *sums, const float *weights, const float *values) {
+  for (int t = 0; t < 8; t++, sums += 32, weights += 32) {
+    aie::store_v(sums, plus(load(weights), -1.0f).to_vector<float>());
+    scale(tokens(out, t), values, 32, split(load(weights)));
+  }
+}
+#else
 // out *= gate / sum for 32 tokens. sums and gates: [8 of 4 tokens][4 tokens][8 times the same number]
 NOINLINE void finish(float *out, const float *sums, const float *gates) {
   for (int t = 0; t < 8; t++, sums += 32, gates += 32) {
@@ -159,6 +170,7 @@ NOINLINE void finish(float *out, const float *sums, const float *gates) {
     }
   }
 }
+#endif
 NOINLINE void heads_out(const float *from, int32 *to, int first) {  // [8 of 8 tokens][16 of 8 numbers] -> two parts of 32 numbers from first * 32 on
   for (int i = 0; i < 2; i++)
     for (int t = 0; t < 2; t++) {
@@ -203,7 +215,10 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
   const int32 *const weights[2] = {e0, e1};
   int32 *const own = second ? e1 : e0;
   const int own_free = 48 + (second ? 12 : 6), own_full = own_free + 1, theirs_free = second ? 6 : 32 + 12, theirs_full = theirs_free + 1;
-  float *const sums = (float *)own + 1152, *const gates = sums + 256;  // behind the queries
+  float *const sums = (float *)own + 1152;                         // behind the queries
+#ifndef MODEL_QWEN3
+  float *const gates = sums + 256;
+#endif
 
   aie::set_rounding(aie::rounding_mode::conv_even);
   make_table(table);
@@ -215,7 +230,12 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
       acquire_greater_equal(own_free, 1);
       for (int pass = 0; pass < p.passes; pass++) {
         skip(half * 3);
+#ifdef MODEL_QWEN3
+        const float *weights = (const float *)take();
+        start(sum, sums, weights + second * 256, weights + 512);
+#else
         copy(take() + second * 256, gates, 1024);
+#endif
         used();
         for (int i = 0; i < 2; i++) {
           const int32 *queries = take();
@@ -223,15 +243,21 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
           used();
         }
         skip(!half * 3);
+#ifndef MODEL_QWEN3
         clear(sum, 64);
         clear(sums, 4);
+#endif
         int d = pass * 64 + second * 32 - p.first;
         for (int i = 0; i < p.keys; i++, d -= 32) {
           const int32 *k = take(), *v = take();
           attend(own, k, v, sum, sums, d, p.window);
           used(), used();
         }
+#ifdef MODEL_QWEN3
+        finish(sum, sums);
+#else
         finish(sum, sums, gates);
+#endif
         for (int i = 0; i < 2; i++) {
           heads_out(sum, r.take(), i * 2);
           r.give();

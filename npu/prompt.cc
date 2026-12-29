@@ -1,4 +1,4 @@
-// LFM3 prompt processing: 32 tokens at once on 32 cores. The two cores of a pair read the same weights: `first` computes tokens 0 to 15,
+// Prompt processing: 32 tokens at once on 32 cores. The two cores of a pair read the same weights: `first` computes tokens 0 to 15,
 // the other core tokens 16 to 31. Each core multiplies its own rows and keeps only its own part of the residual and of x.
 // The parts of x circulate through the 16 cores with the same tokens. The products of the rows that use the same columns follow each other,
 // so x circulates once for 2 to 4 products.
@@ -73,6 +73,20 @@ NOINLINE void gate(float *a, const float *b, int32 *part, const int32 *constant)
   to_parts(a, part, constant);
 }
 
+// The sums of the 32 rows of a, as the inputs for the offsets of the weights: see kShifts
+SMALL NOINLINE void shift_inputs(const float *a, int round, float *to) {
+  for (int q = 0; q < 4; q++) {                                      // 4 tokens
+    A s = aie::zeros<accfloat, 32>();
+    for (int d = 0; d < 4; d++) s = aie::add(s, aie::load_v<32>(a + (d * 2 + q / 2) * kUnitFloats + q % 2 * 32));
+    for (int k = 0; k < 2; k++) {
+      const F v = s.to_vector<float>();
+      const int row = round + k * kBlocks;
+      for (int t = 0; t < 4; t++) to[(row / 8 * 2 + q / 2) * kUnitFloats + (q % 2 * 4 + t) * 8 + row % 8] = aie::reduce_add(aie::shuffle_down(v, t * 8).extract<8>(0));
+      s = mul(split(s), all(0.0625f));
+    }
+  }
+}
+
 SMALL NOINLINE void add_sums(const int32 *parts, float *sums) {       // of 8 cores
   auto s = aie::load_v<16>(sums);
   for (int c = 0; c < 8; c++) s = aie::add(s, aie::load_v<16>((const float *)parts + c * (kPartBytes / 8)));
@@ -102,6 +116,9 @@ SMALL NOINLINE void add(const float *weight, const float *own, const float *norm
       h += 32;
     }
   }
+}
+SMALL NOINLINE void add(const float *own, float *h) {                // the same without a norm
+  for (int i = 0; i < 4 * kGroupFloats; i += 32) aie::store_v(h + i, A(aie::add(load(own + i), aie::load_v<32>(h + i))).to_vector<float>());
 }
 // x = residual * norm weight * factor. work: 4 groups, x as float32
 SMALL NOINLINE void normalize(const float *weight, const float *h, const float *norm, int32 *narrow, float *work, const int32 *constant) {
@@ -182,7 +199,6 @@ SMALL NOINLINE void mix(const float *base, const float *factor, float *x, float 
 
 // ---------------------------------------------------------------- data movement
 constexpr int kAhead = 4;           // parts sent before the first one is used
-constexpr int kBlocks = 7680 / 512; // rounds of the feed-forward products
 
 // Like Ring in pair.h, but one function for all of them: the program memory is almost full.
 struct Buffers {
@@ -281,11 +297,13 @@ struct Core {
   }
   SMALL NOINLINE_MEMBER void residual(float *groups, bool draft) {
     const ResidualTail *tail = (const ResidualTail *)weights();
-    if (draft) {
+    if (kDrafts && draft) {
       mix(tail->base[0][0], factor + kGroupFloats / 2, groups, h, groups == own ? own + 4 * kGroupFloats : own);
-    } else {
+    } else if constexpr (kPostNorms) {
       measure(groups);
       add(tail->post[0], groups, norm, h);
+    } else {
+      add(groups, h);
     }
     renew(tail->norm[0]);
   }
@@ -334,19 +352,28 @@ struct Core {
     }
     move(out, narrow, 4 * kPartBytes);
   }
-  SMALL NOINLINE_MEMBER void feed_forward(int blocks) {
+  SMALL NOINLINE_MEMBER void feed_forward(int blocks, bool shifted) {
     float *a = own, *b = own + kGroupFloats, *down = own + 2 * kGroupFloats;
     clear(down, 4);
+    if (kShifts && shifted) clear(factor, 1);
     start(5 * blocks - 1, 1);
     for (int i = 0; i < blocks; i++) {
       multiply_all(a, 2);
       gate(a, b, extra, constant);
+      if (kShifts && shifted) shift_inputs(a, i, factor);
       if (i + 1 == blocks) {        // `narrow` is not needed again
         left = 1;
         slot = 4;
         send();
       }
       if (i > 0) multiply(down, 4); // the products with the x of the round before
+    }
+    if (kShifts && shifted) {
+      to_parts(factor, extra, constant);
+      left = 1;
+      slot = 4;
+      send();
+      multiply(down, 4);
     }
     multiply(down, 4);
     residual(down, blocks != kBlocks);
@@ -401,13 +428,13 @@ extern "C" SMALL void RUN(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4,
     }
     for (int i = 0; i < s.count; i++) {
       const int op = s.op[i];
-      if (op == kStepConvolution) {
+      if (kConvolutions > 0 && op == kStepConvolution) {
         c.convolution();
-      } else if (op == kStepFeedForward || op == kStepMixFeedForward) {
-        c.feed_forward(op == kStepFeedForward ? kBlocks : kDraftBlocks);
-      } else if (op == kStepTap) {
+      } else if (op == kStepFeedForward || (kDrafts && op == kStepMixFeedForward) || (kShifts && op == kStepShifted)) {
+        c.feed_forward(!kDrafts || op == kStepFeedForward ? kBlocks : kDraftBlocks, op == kStepShifted);
+      } else if (kDrafts && op == kStepTap) {
         c.tap();
-      } else if (op == kStepMixIn) {
+      } else if (kDrafts && op == kStepMixIn) {
         c.mix_in();
       } else {
         const bool attention = op == kStepAttention;
@@ -415,8 +442,8 @@ extern "C" SMALL void RUN(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4,
         c.multiply_all(own, 4);
         if (attention) {
           c.result(own, 4);
-          c.multiply_all(own, 3);
-          c.result(own, 3);
+          c.multiply_all(own, kInputGroups - 4);
+          c.result(own, kInputGroups - 4);
         } else {
           c.residual(own, op == kStepMixOutput);
         }

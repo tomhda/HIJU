@@ -1,6 +1,7 @@
 // Data layout shared by the NPU cores and the host.
 #pragma once
 #include <stdint.h>
+#include "model.h"
 
 // Two sets of 16 cores compute two tokens that follow each other. The two cores with the same rows receive one stream of 9,216-byte chunks:
 //   for each token init (stage, residual) and init (x), then for each stage its weights and, if it has one, a tail chunk.
@@ -15,14 +16,16 @@ struct Stage {
   int32_t round_chunks; // chunks per product
   int32_t groups;       // plain part: products of 32 rows
   int32_t group_chunks;
-  int32_t before;       // tail: 1 if the squared sums are exchanged first
+  int32_t before;       // tail: 1 if the squared sums are exchanged first, for the post norm
   int32_t blocks;       // tail: blocks of 32 values sent per core
   int32_t gate;         // streamed part returns silu(a) * b as the next x
   int32_t wide;         // plain part reads x from the 7,680 buffer
   int32_t tail;         // 1 if a tail chunk follows; a stage without one is the last of its run
   int32_t stages;       // init only
   int32_t sends = 1;    // blocks of 32 rows that a core sends after each round. 2: the weights have 2 bits and the products 64 rows
-  int32_t pad[3];
+  int32_t shift = 0;    // the plain part continues with the offsets of the weights, see below
+  int32_t attention = 0; // the streamed part is followed by the attention, see attention.h
+  int32_t pad;
 };
 enum { kNothing, kResidual, kShortConv };
 
@@ -31,9 +34,27 @@ constexpr int kTailSlot = 64;                               // tail: ring slot o
 constexpr int kTailPost = 128, kTailNorm = 1024;            // residual: 128 post norm weights, 2,048 norm weights
 constexpr int kTailConv = 1024, kTailState = 1024 + 3584;   // convolution: [7][128] weights, [7][128] states
 
+// Decoding in one run: the init chunk of a token also has its rotary embedding, and the streamed products of the queries, keys and values are followed
+// by a chunk for the attention, then by `pieces` chunks of keys and values. position: of the first token; the memory has the ones before it.
+constexpr int kInitTurn = 64;
+struct Turn {
+  int32_t pieces, position, pad[14];
+  float cos[64], sin[64];
+};
+static_assert(kInitTurn + sizeof(Turn) <= kInitBody);
+constexpr int kAttentionRounds = kHeads / kKv * kHead / 32;  // result rounds: 32 numbers of a query head from each core, half of the sum
+struct AttentionTail {
+  Stage next;
+  float query[kHead], key[kHead];               // norm weights with the factors of the scores and of the keys
+  float shift[kHead], first_key[kHead], first_value[kHead];
+};
 // x buffers. Sums are -136 * sum(32 inputs).
 constexpr int kNarrowX = 256, kNarrowBytes = 256 + 4096;                     // sums[64], x[2048]
 constexpr int kWideX = 1024, kWideBytes = 1024 + 15360;                      // sums[240], x[7680]
+// Q4_1: the weights of 32 columns in a row are Q4_0 weights plus one offset. So the sums of 32 inputs are the inputs for the offsets. They follow
+// x as 512 more columns: column 32 * core + round has the sum of the inputs that the core has computed in this round. An offset has 8 bits:
+// weight + weight / 16. So the column kBlocks behind has the same sum / 16.
+constexpr bool kShifts = kFfn + 512 <= 7680 && 2 * kBlocks <= 32;
 
 // One block travels to every core and to the host. 16 of them form one round, in core order.
 struct Block {
@@ -64,7 +85,8 @@ struct Steps {
   int32_t count, op[15];
 };
 // The last four are for the draft model and the values that it needs from this one: see Core in prompt.cc
-enum { kStepConvolution, kStepOutput, kStepFeedForward, kStepAttention, kStepTap, kStepMixIn, kStepMixOutput, kStepMixFeedForward };
+enum { kStepConvolution, kStepOutput, kStepFeedForward, kStepAttention, kStepTap, kStepMixIn, kStepMixOutput, kStepMixFeedForward,
+       kStepShifted };                       // a feed-forward step with offsets
 constexpr int kDraftBlocks = 6144 / 512;     // rounds of the feed-forward products of the draft model
 // Pieces after the products of a step
 struct ConvolutionTail {                     // one for 32 of the 128 rows of a pair

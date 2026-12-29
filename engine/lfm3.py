@@ -1,4 +1,4 @@
-"""Python binding for build/engine.dll."""
+"""Python binding for engine.dll."""
 import ctypes as c
 import os
 from pathlib import Path
@@ -6,14 +6,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ("conv_in", "conv_out", "ffn", "attn_in", "head", "prompt", "prefill")
-VOCAB = 128000
 
 
-def token_ids(tokens):
+def token_ids(tokens, vocabulary):
     """The tokens as an array for the engine."""
     ids = np.asarray(tokens)
-    if ids.ndim != 1 or not len(ids) or ids.dtype.kind not in "iu" or ids.min() < 0 or ids.max() >= VOCAB:
-        raise ValueError(f"expected at least one token, with numbers from 0 to {VOCAB - 1}")
+    if ids.ndim != 1 or not len(ids) or ids.dtype.kind not in "iu" or ids.min() < 0 or ids.max() >= vocabulary:
+        raise ValueError(f"expected at least one token, with numbers from 0 to {vocabulary - 1}")
     return np.ascontiguousarray(ids, np.int32)
 
 
@@ -101,13 +100,14 @@ class Engine:
     # Idle OpenMP threads must sleep: spinning slows the NPU runs.
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
-    def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True, draft_model=None):
+    def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True, draft_model=None, build=ROOT / "build"):
+        """build: the folder with the files that build.py wrote for this model"""
         try:
-            d = self.dll = c.CDLL(str(ROOT / "build/engine.dll"))
+            d = self.dll = c.CDLL(str(Path(build) / "engine.dll"))
         except OSError as e:
             raise RuntimeError("cannot load engine.dll. It needs the NPU driver and the Microsoft Visual C++ Redistributable (x64)") from e
-        if not hasattr(d, "lfm3_follow_tree"):
-            raise RuntimeError("the files in build/ belong to another version: python build.py")
+        if not hasattr(d, "lfm3_vocabulary"):
+            raise RuntimeError(f"the files in {build} belong to another version: python build.py")
         d.lfm3_error.restype = c.c_char_p
         d.lfm3_open.restype = c.c_void_p
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
@@ -122,11 +122,12 @@ class Engine:
         d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_reset.argtypes = d.lfm3_close.argtypes = d.lfm3_back.argtypes = [c.c_void_p]
         d.lfm3_times.argtypes = d.lfm3_test.argtypes = d.lfm3_save.argtypes = d.lfm3_second.argtypes = [c.c_void_p, c.c_void_p]
-        self.arguments = str(model).encode(), str(ROOT / "build").encode(), context, threads
+        self.arguments = str(model).encode(), str(build).encode(), context, threads
         self.draft_model = draft_model and str(draft_model).encode()
         self.recovered, self.failure = 0, None  # how often the NPU had to be opened again, and why the last time
         self._open()
-        self.logits = np.empty(VOCAB, np.float32)
+        self.vocabulary = d.lfm3_vocabulary()
+        self.logits = np.empty(self.vocabulary, np.float32)
         self.states = np.empty(d.lfm3_saved_floats(), np.float32)
         self.context, self.drafts = context, Drafts() if drafts else None
         self.steps = self.accepted = 0  # runs of step(), and how often it had the logits already
@@ -188,7 +189,7 @@ class Engine:
 
         A beginning that the context already holds is not read again. If the context continues differently,
         it goes back to the end of the previous read(), or to the start."""
-        tokens = token_ids(tokens).tolist()
+        tokens = token_ids(tokens, self.vocabulary).tolist()
         self._drop()
         same = 0
         while same < min(len(self.tokens), len(tokens) - 1) and self.tokens[same] == tokens[same]:
@@ -210,7 +211,7 @@ class Engine:
 
     def prompt(self, tokens):
         """Append all tokens, up to 1,024 at a time, and return the logits of the last one."""
-        ids = token_ids(tokens)
+        ids = token_ids(tokens, self.vocabulary)
         self._drop()
         if self.drafts:
             self.drafts.check(int(ids[0]))
@@ -230,8 +231,9 @@ class Engine:
         """Append a token and return its logits. They stay valid until the next step.
 
         The NPU computes a guess for the token after it at the same time. If the next call has this token, its logits are
-        there already. The guesses change the speed only: the logits are the same bit for bit."""
-        token = int(token_ids([token])[0])
+        there already. With LFM3 the logits are the same bit for bit. With Qwen3 they differ by rounding: the NPU
+        rounds the keys and values of earlier runs, but not those of the token before it in the same run."""
+        token = int(token_ids([token], self.vocabulary)[0])
         if self.drafts:
             self.drafts.check(token)
         if self.draft == token:
@@ -260,7 +262,7 @@ class Engine:
         Every token is drawn from the logits behind the ones before it, as with a step() for each of them.
         seen: the tokens for the repetition penalty. The guesses count as seen from their place on. banned: tokens that must not come
         parents: the guesses branch. parents[i] is the index of the guess before guess i, or -1 for `token`. At most 15 guesses."""
-        ids = token_ids([token, *guesses])
+        ids = token_ids([token, *guesses], self.vocabulary)
         seen, banned = (np.fromiter(v, np.int32) for v in (seen, banned))
         out, numbers = np.empty(len(ids), np.int32), (rng or np.random.default_rng()).random(len(ids))
         self._drop()

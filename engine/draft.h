@@ -268,7 +268,7 @@ void draft_attention(DraftLayer& d, int shape, Lane& lane) {
   {
 #pragma omp for schedule(static)
     for (int t = 0; t < kCoreTokens; t++) {
-      float* values = &lane.y[size_t(t) * 7 * 512];
+      float* values = &lane.y[size_t(t) * kInputs];
       for (int r = 0; r < 6; r++)
         for (int pair = 0; pair < kPairs; pair++)
           for (int e = 0; e < 4; e++) std::memcpy(values + (r * kPairs + pair) * kRows + e * 8, result(lane.groups, shape, pair, r, t) + unit(t, e), 32);

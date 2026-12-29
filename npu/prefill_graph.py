@@ -4,9 +4,10 @@ A column has one stream of weights, which goes to both pairs. With two chunks, e
 chunk, each pair takes its own half of the stream. x is broadcast from the memory tiles, which keep it for all passes of a step: for the pairs
 of a chunk, sets 0 to 2 (of 16 tokens) of the first cores, those of the second cores, and set 3 of both. The instruction streams share one xclbin:
     product CHUNKS PASSES      the products with 2,048 columns and PASSES * 1,024 rows
-    attention CHUNKS KEYS...   the attention and the output projection. KEYS: pieces of 32 keys for each chunk
-    feed_forward CHUNKS        the feed-forward block
-Arguments of a run: A weights [16][pass][512 columns][4 pieces], B plans and x, C keys and values [4 heads][32 keys][2 pieces], D results.
+    attention CHUNKS HEADS PIECES KEYS...  the attention and the output projection. HEADS: of the keys. KEYS: groups of 32 keys for each chunk.
+                               PIECES: in the memory for 32 keys. The last two of them are read
+    feed_forward CHUNKS BLOCKS the feed-forward block with BLOCKS * 512 channels
+Arguments of a run: A weights [16][pass][512 columns][4 pieces], B plans and x, C keys and values [HEADS][32 keys][PIECES], D results.
 The host writes the lengths and the distance of the heads in C into the instruction stream (prefill.h): KEYS and STRIDE only mark the places."""
 import sys
 import numpy as np
@@ -178,7 +179,7 @@ with mlir_mod_ctx() as ctx:
                 which come much later: so the NPU does not wait for their descriptors. Returns the tasks of the results and of x."""
                 n = passes * blocks
                 part = lambda i: weights + i * n * 4 * PIECE
-                size, stride = (PIECE, 16 * PIECE) if gated else (8 * RESULT, passes * 8 * RESULT)  # of a pass; the distance of the 16 parts
+                size, stride = (PIECE, (passes + 1) * PIECE) if gated else (8 * RESULT, passes * 8 * RESULT)  # of a pass; the distance of the 16 parts
                 sent = []
                 for i in range(COLUMNS):
                     sent.append(tasks(f"w{i}", [line(plans[0], plans[1] + (i + 8 * two) * plans[2], PIECE)]))
@@ -213,16 +214,18 @@ with mlir_mod_ctx() as ctx:
                                       [(B, c * PAIRS * 5 * PIECE + PIECE, 5 * PIECE) for c in range(2)])
                 wait(received)
             elif kind == "feed_forward":                           # B: [chunk][16][plan, x]. D: [chunk]{[16][plan, x], [16] results}
-                size = PAIRS * (16 * PIECE + 16 * RESULT)
-                keep(15 * chunks, 4)
-                gates, _ = product(15, 4, 0, (D, PIECE, size), (B, 0, 5 * PIECE), [(B, c * PAIRS * 5 * PIECE + PIECE, 5 * PIECE) for c in range(2)], True)
-                keep(2 * chunks, 15)
-                rows, wide = product(2, 15, PAIRS * 60 * 4 * PIECE, (D, PAIRS * 16 * PIECE, size), (D, 0, 16 * PIECE),
-                                           [(D, c * size + PIECE, 16 * PIECE) for c in range(2)], now=False)
+                many, = shape
+                size = PAIRS * ((many + 1) * PIECE + 16 * RESULT)
+                keep(many * chunks, 4)
+                gates, _ = product(many, 4, 0, (D, PIECE, size), (B, 0, 5 * PIECE), [(B, c * PAIRS * 5 * PIECE + PIECE, 5 * PIECE) for c in range(2)], True)
+                keep(2 * chunks, many)
+                rows, wide = product(2, many, PAIRS * many * 4 * 4 * PIECE, (D, PAIRS * (many + 1) * PIECE, size), (D, 0, (many + 1) * PIECE),
+                                           [(D, c * size + PIECE, (many + 1) * PIECE) for c in range(2)], now=False)
                 wait(gates)                                        # x of the second product is complete
                 start(wide)
                 wait(rows)
             else:                                                  # B: [chunk][16][plan, 2 x (gates, queries)]. D: [chunk]{[16][plan, x], [16] results}
+                heads, pieces, *keys = shape
                 size, before = PAIRS * (5 * PIECE + 16 * RESULT), None
                 for c in range(chunks):
                     received = [tasks(f"r{i}", [(D, c * size + (i * 5 + 1) * PIECE + p * 2 * PART, [2, 2, PART], [PART, 4 * PART, 1], BdIteration(2, 8 * PART))], 2, True)
@@ -232,7 +235,8 @@ with mlir_mod_ctx() as ctx:
                         at = (c * PAIRS + 2 * i) * 7 * PIECE
                         sent.append(tasks(f"w{i}", [line(B, at, PIECE)]))
                         sent.append(tasks(f"w{i}", [(B, at + PIECE, [2, 6, RESULT], [7 * PIECE, RESULT, 1], BdIteration(2, 3 * PIECE)),
-                                                    line(C, i // 2 * STRIDE * 2 * PIECE, shape[c] * 2 * PIECE)], 2))
+                                                    line(C, i * heads // COLUMNS * STRIDE * 2 * PIECE, keys[c] * 2 * PIECE) if pieces == 2 else
+                                                    (C, (i * heads // COLUMNS * STRIDE * pieces + pieces - 2) * PIECE, [keys[c], 4, PIECE // 2], [pieces * PIECE, PIECE // 2, 1], None)], 2))
                     start(received, sent)
                     if before:
                         wait(before[0])

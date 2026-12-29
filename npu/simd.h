@@ -1,6 +1,7 @@
 // Float32 arithmetic on 32 lanes, built from bfloat16 products.
 #pragma once
 #include <aie_api/aie.hpp>
+#include "model.h"
 #ifndef ROLLED
 #define ROLLED
 #endif
@@ -10,6 +11,9 @@ using F = aie::vector<float, 32>;
 using I = aie::vector<int32, 32>;
 using A = aie::accum<accfloat, 32>;
 #define INLINE static inline __attribute__((always_inline))
+#ifndef SHARED
+#define SHARED INLINE
+#endif
 
 // hi + lo keeps 16 significant bits of a float32 vector.
 struct D {
@@ -36,9 +40,9 @@ INLINE A mul(const D &a, const D &b) {
 INLINE A mul(const D &a, const B &b) { return aie::mac(A(aie::mul(a.hi, b)), a.lo, b); }
 INLINE A plus(const A &a, float v) { return aie::add(a, aie::broadcast<float, 32>(v)); }
 
-// 1 / sqrt(s / 2048 + 1e-5)
-INLINE D inverse_rms(const F &s) {
-  const D m = split(plus(mul(split(acc(s)), all(1.0f / 2048)), 1e-5f));
+// 1 / sqrt(s / 2048 + kEps)
+SHARED D inverse_rms(const F &s) {
+  const D m = split(plus(mul(split(acc(s)), all(1.0f / 2048)), kEps));
   A mean = aie::mul(m.hi, all(1.0f));
   mean = aie::mac(mean, m.lo, all(1.0f));
   const I bits = mean.to_vector<float>().cast_to<int32>();
@@ -52,6 +56,20 @@ INLINE D inverse_rms(const F &s) {
     y = split(mul(y, split(u)));
   }
   return y;
+}
+
+// 1 / x
+SHARED D inverse(const F &x) {
+  D q = split(acc(aie::sub(aie::broadcast<int32, 32>(0x7ef311c7), x.cast_to<int32>()).cast_to<float>()));
+  const D y = split(acc(x));
+  for (int i = 0; i < 3; i++) {
+    A u = acc(aie::broadcast<float, 32>(2.0f));
+    const D t = split(mul(y, q));
+    u = aie::sub(u, t.hi);
+    u = aie::sub(u, t.lo);
+    q = split(mul(q, split(u)));
+  }
+  return q;
 }
 
 INLINE F sigmoid(const F &g) {
@@ -90,7 +108,7 @@ INLINE F sigmoid(const F &g) {
 
 INLINE float sum_of(const B &x, float scale) { return aie::reduce_add(A(aie::mul(x, all(scale))).to_vector<float>()); }
 
-INLINE void copy(const void *from, void *to, int bytes) {
+SHARED void copy(const void *from, void *to, int bytes) {
   const int32 *__restrict a = (const int32 *)from;
   int32 *__restrict b = (int32 *)to;
   for (int i = 0; i < bytes / 64; i++) chess_prepare_for_pipelining {

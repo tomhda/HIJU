@@ -1,6 +1,7 @@
 """Build the NPU kernels, their instruction streams and engine.dll into build/.
 
-Usage: python build.py [npu] [engine] [archive]
+Usage: python build.py [qwen3] [npu] [engine] [archive]
+qwen3: for Qwen3-1.7B, into build/qwen3/. Otherwise for LFM3-1.7B
 archive: the zip file with the built files for a release"""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -15,15 +16,18 @@ import zipfile
 from download import ARCHIVE, LOCAL, RELEASE, fetch
 
 ROOT = Path(__file__).resolve().parent
-OUT, WORK, XRT = ROOT / "build", ROOT / "build/npu", LOCAL / "xrt_sdk/xrt"
+MODEL = "qwen3" if "qwen3" in sys.argv[1:] else "lfm3"
+OUT = ROOT / "build" if MODEL == "lfm3" else ROOT / "build" / MODEL
+WORK, XRT = OUT / "npu", LOCAL / "xrt_sdk/xrt"
 XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_sdk.zip",
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
 # source, object file, definitions
-KERNELS = [("lfm3", "lfm3"), ("prefill", "prefill"), *(("prompt", f"prompt{k}", f"-DSECOND={k}", f"-DRUN=run{k}") for k in range(2))]
+KERNELS = [("lfm3", "lfm3") if MODEL == "lfm3" else ("decode", "decode"), ("prefill", "prefill"), *(("prompt", f"prompt{k}", f"-DSECOND={k}", f"-DRUN=run{k}") for k in range(2))]
 # graph, instruction stream, xclbin, arguments of the graph; engine.cpp checks the same numbers.
 # lfm3: chunks between cores, chunks per core, result rounds of a token. prompt: pieces per pair, result groups per core.
-# prefill: the step, chunks of 128 tokens, then the passes of a product or marks for the lengths of the keys.
-STREAMS = [
+# decode: layers, those with offsets, chunks behind the last keys, result rounds of a token, chunks between the cores.
+# prefill: the step, chunks of 128 tokens, then the passes of a product, the heads of the keys and marks for their lengths, or the channels / 512.
+STREAMS = {"lfm3": [
     ("graph", "first", "lfm3", 526, 526, 65),
     ("graph", "middle", None, 477, 477, 61),
     ("graph", "last", None, 949, 949, 304),
@@ -44,14 +48,28 @@ STREAMS = [
     ("prefill_graph", "prefill_convolution", "prefill", "product", 1, 6),
     ("prefill_graph", "prefill_queries", None, "product", 1, 4),
     ("prefill_graph", "prefill_output", None, "product", 1, 2),
-    ("prefill_graph", "prefill_attention", None, "attention", 1, 101),
-    ("prefill_graph", "prefill_feed_forward", None, "feed_forward", 1),
+    ("prefill_graph", "prefill_attention", None, "attention", 1, 4, 2, 101),
+    ("prefill_graph", "prefill_feed_forward", None, "feed_forward", 1, 15),
     ("prefill_graph", "prefill_convolution2", None, "product", 2, 6),
     ("prefill_graph", "prefill_queries2", None, "product", 2, 4),
     ("prefill_graph", "prefill_output2", None, "product", 2, 2),
-    ("prefill_graph", "prefill_attention2", None, "attention", 2, 101, 107),
-    ("prefill_graph", "prefill_feed_forward2", None, "feed_forward", 2),
-]
+    ("prefill_graph", "prefill_attention2", None, "attention", 2, 4, 2, 101, 107),
+    ("prefill_graph", "prefill_feed_forward2", None, "feed_forward", 2, 15),
+], "qwen3": [
+    ("decode_graph", "decode", "decode", 28, 3, 758, 1306, 6072),
+    ("decode_graph", "decode_no_head", None, 28, 3, 162, 1008, 6072),
+    ("prompt_graph", "prompt_first", "prompt", 72, 12),
+    ("prompt_graph", "prompt_middle", None, 394, 12),
+    ("prompt_graph", "prompt_middle_shifted", None, 402, 12),
+    ("prompt_graph", "follow_last", None, 330, 4),
+    ("prompt_graph", "follow_head", None, 840, 108),
+    ("prefill_graph", "prefill_queries", "prefill", "product", 1, 4),
+    ("prefill_graph", "prefill_attention", None, "attention", 1, 8, 3, 101),
+    ("prefill_graph", "prefill_feed_forward", None, "feed_forward", 1, 12),
+    ("prefill_graph", "prefill_queries2", None, "product", 2, 4),
+    ("prefill_graph", "prefill_attention2", None, "attention", 2, 8, 3, 101, 107),
+    ("prefill_graph", "prefill_feed_forward2", None, "feed_forward", 2, 12),
+]}[MODEL]
 
 
 def run(*command, **options):
@@ -85,7 +103,7 @@ def npu():
     def kernel(name, out, *defines):
         # The macro skips the part of the AIE API that needs the headers of Vitis.
         run(peano / "bin/clang++.exe", "-O2", "-std=c++20", "--target=aie2p-none-unknown-elf", "-DNDEBUG", "-D__AIE_API_AIE_ADF_HPP__", "-w",
-            f"-I{mlir_aie / 'include'}", f"-I{WORK}", "-c", *defines, ROOT / f"npu/{name}.cc", "-o", WORK / f"{out}.o")
+            f"-I{mlir_aie / 'include'}", f"-I{WORK}", "-c", f"-DMODEL_{MODEL.upper()}", *defines, ROOT / f"npu/{name}.cc", "-o", WORK / f"{out}.o")
 
     def stream(graph, name, xclbin, *shape):
         (WORK / f"{name}.mlir").write_text(run(sys.executable, ROOT / f"npu/{graph}.py", *shape), encoding="utf-8")
@@ -116,7 +134,7 @@ def engine():
     env = msvc()
     cl = shutil.which("cl.exe", path=next(v for k, v in env.items() if k.upper() == "PATH"))
     run(cl, "/nologo", "/LD", "/EHsc", "/std:c++20", "/O2", "/MD", "/openmp", "/arch:AVX512", "/fp:contract", "/utf-8", "/DNDEBUG",
-        "/D__WINDOWS__", "/DWIN32_LEAN_AND_MEAN", "/Zc:__cplusplus", f"/I{XRT / 'include'}", ROOT / "engine/engine.cpp",
+        f"/DMODEL_{MODEL.upper()}", "/D__WINDOWS__", "/DWIN32_LEAN_AND_MEAN", "/Zc:__cplusplus", f"/I{XRT / 'include'}", ROOT / "engine/engine.cpp",
         XRT / "lib/xrt_coreutil.lib", f"/Fo{OUT}\\", f"/Fe{OUT / 'engine.dll'}", env=env)
 
 
@@ -133,8 +151,8 @@ def archive():
 
 
 if __name__ == "__main__":
-    parts = sys.argv[1:] or ["npu", "engine"]
-    OUT.mkdir(exist_ok=True)
+    parts = [a for a in sys.argv[1:] if a != MODEL] or ["npu", "engine"]
+    OUT.mkdir(parents=True, exist_ok=True)
     xrt()
     for part in parts:
         {"npu": npu, "engine": engine, "archive": archive}[part]()
