@@ -1,0 +1,284 @@
+# How HIJU works
+
+[Usage](../README.md) · [日本語](ja/how-it-works.md)
+
+## Division of work
+
+LFM3-1.7B has 24 layers: 13 with a short convolution (kernel size 7) and 11 with attention.
+
+| Device | Work |
+|---|---|
+| NPU | All matrix products and SiLU gates of the 24 layers, and a 2-bit output layer |
+| NPU, decode and prefill with up to 64 tokens | RMSNorm, residual additions and short convolutions |
+| NPU, prefill with more than 64 tokens | Attention |
+| CPU (AVX-512) | Embedding lookup, the KV cache, and the recomputation of the largest logits |
+| CPU, decode and prefill with up to 64 tokens | Attention with RoPE |
+| CPU, prefill with more than 64 tokens | RMSNorm, residual additions, short convolutions and RoPE |
+
+In decode and in prefill with up to 64 tokens, one NPU run covers everything from the output of one attention layer to the input of the next. A forward pass takes 12 runs, for two consecutive tokens in decode or for 32 tokens in prefill. Prefill with more than 64 tokens takes 3 runs per layer for 128 or 256 tokens.
+
+## Files
+
+| Path | Contents |
+|---|---|
+| [`npu/lfm3.cc`](../npu/lfm3.cc) | AIE2P kernels for decode |
+| [`npu/prompt.cc`](../npu/prompt.cc) | AIE2P kernels for prefill with up to 64 tokens |
+| [`npu/prefill.cc`](../npu/prefill.cc) | AIE2P kernels for prefill with more than 64 tokens |
+| [`npu/product.py`](../npu/product.py), [`npu/prefill_product.py`](../npu/prefill_product.py), [`npu/prefill_chain.py`](../npu/prefill_chain.py) | Generate the assembly of the prefill matrix products from modulo schedules |
+| [`npu/simd.h`](../npu/simd.h), [`npu/pair.h`](../npu/pair.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
+| [`npu/graph.py`](../npu/graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
+| [`engine/engine.cpp`](../engine/engine.cpp) | GGUF loader, weight layout, XRT runs, attention |
+| [`engine/prefill.h`](../engine/prefill.h) | Host side of the prefill with more than 64 tokens |
+| [`engine/draft.h`](../engine/draft.h) | Host side of the draft model |
+| [`engine/check.h`](../engine/check.h) | Checks of the NPU results |
+| [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
+
+## Decode
+
+Decode uses 32 cores: two sets of 16 cores compute one token each, for two consecutive tokens.
+
+- Each of the two MM2S channels of a shim tile sends weights to the two cores with the same rows, one in each set. The 16 cores of a set divide the rows of every matrix in units of 32. Each weight stream starts at a multiple of 512 KB.
+- The weight stream also carries descriptions of the next operations, normalization weights and convolution states. A single xclbin therefore runs every layer.
+- In each set, four neighboring cores collect their results through shared memory. One memory tile joins the four groups and broadcasts them to all cores of the set and to the host. Every core keeps the complete residual stream and builds the input of the next product itself.
+- The short convolution of the second token needs the new state of the first one. The two cores with the same rows are vertical neighbors and pass this state through shared memory.
+- Four instruction streams (first, middle, last, and last without the output layer) set the length of the transfers.
+- The host writes a mark at the end of the result buffer and continues as soon as the NPU has overwritten it. It collects the completion signal of the driver after it has started the next run.
+
+### Two tokens at once
+
+`Engine.step()` uses the same weights to process the current token and a prediction for the next token in parallel. If the prediction is correct, the next call returns the logits already computed for that token. Otherwise, the engine overwrites the predicted token’s KV cache entries and convolution state as it processes the actual token.
+
+The prediction looks for the last 3 tokens, then for the last 2 and the last one, in the tokens seen so far, and takes the token that followed the most recent match. The search covers the prompt, the generated tokens and earlier contexts. If recent predictions were right too rarely to save time, the engine computes a single token.
+
+The logits are bitwise identical to those of single tokens. [`check_two.py`](../check_two.py) verifies this.
+
+### Repeated text
+
+`Engine.follow()` verifies up to 31 predicted tokens in one forward pass. `chat.py` uses it for answers that repeat parts of the context, such as a corrected text or program: `Copies` looks for the last 4 or more tokens in the context and predicts the tokens that followed them.
+
+- The forward pass uses the prefill program for 32 tokens, which also returns the residual after the last layer.
+- The output layer for these tokens is quantized to 4 bits and takes 3 more runs of the same program. The CPU recomputes the largest logits with the Q6_K weights. The weights for these runs take 216 MB.
+- The CPU draws a token at every position with repetition penalty, top-k and temperature, from the logits after the preceding tokens. The predictions are accepted up to the first one that differs from the drawn token. The KV cache and the convolution states continue from the last accepted token.
+- The number of predictions depends on how many were right recently. If they are not expected to save time, `chat.py` uses `Engine.step()`.
+
+### Draft model
+
+With `--draft`, `chat.py` uses speculative decoding with [DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2), a draft model with 5 layers that predicts a block of 15 tokens in one forward pass. Its inputs are the residuals after layers 2, 6, 10, 18 and 22 of LFM3-1.7B, counted from 0.
+
+- The matrix products, convolutions, feed-forward blocks and RMSNorm of the draft model run on the NPU, in the same xclbin as the forward pass of `Engine.follow()`. The attention runs on the CPU.
+- `Engine.guesses()` arranges the 15 most probable predictions as a tree. `Engine.follow()` verifies all branches in one forward pass and accepts the longest one that matches the drawn tokens.
+- Prefill with up to 64 tokens and `Engine.follow()` extract the residuals on the NPU. Prefill with more than 64 tokens takes them from the CPU, which holds the residual stream there.
+- `chat.py` uses the predictions from repeated text instead when they have recently been right more often.
+
+The accepted tokens do not depend on the predictions: they are the ones that `Engine.follow()` returns without predictions. [`check_draft.py`](../check_draft.py) verifies this.
+
+### Output layer
+
+The NPU computes the logits of the whole vocabulary with an output layer quantized to 2 bits. The CPU then recomputes at least the 512 largest ones with the Q6_K weights of the GGUF file and a float32 input. If the 50th largest recomputed value minus 4 times the error (root mean square) is below the smallest candidate, the CPU also recomputes the logits down to that value. The other logits remain approximations from the 2-bit weights. The logits of control tokens such as `<|im_end|>` are always recomputed.
+
+The output layer takes 74 MB of transfers per forward pass, a quarter of what one byte per value would take.
+
+## Prefill
+
+HIJU processes the prompt to compute the logits for the first output token. Rounding errors near the end of the prompt have the greatest effect on these logits, so HIJU uses a higher-precision path for the final tokens.
+
+- **Without DFlash2**, HIJU uses `Engine.step()` for the last token when there are at most 65 new tokens. For longer inputs, it processes the last 32 tokens together using the same path as `Engine.follow()`.
+- **With DFlash2**, HIJU always uses the latter path for the last 32 tokens, or for all new tokens if there are fewer than 32.
+
+The number of tokens left before this final group determines which of the following two NPU programs runs. Each uses all 32 cores.
+
+### More than 64 tokens
+
+The program processes chunks of 128 tokens. A layer takes three runs:
+
+1. The input projection of the short convolution, or the projections to queries, keys, values and gates
+2. The output projection of the short convolution, or the attention with its output projection
+3. The feed-forward block
+
+- Two vertically adjacent cores form a pair, share a weight stream and compute 64 tokens each. Each core expands the 4-bit weights of 32 rows to bfp16 values that include the scales. The other core reads them through shared memory.
+- The two pairs of a column receive the same weight stream. In a run with two chunks, each pair computes one of them with the same weights. In a run with one chunk, each pair uses its half of the stream.
+- The matrix products of 256 columns, 16 in total, form a single modulo-scheduled instruction sequence without idle cycles between them. Memory tiles keep the inputs and send them again for every group of rows.
+- Each pair computes the attention of one query head. It reads the keys and values from host memory in blocks of 32 positions. The host writes the number of blocks into the instruction stream before each run. Layers with a sliding window start at the first block of the window.
+- Between two runs, the CPU computes RMSNorm, the residual additions, the short convolutions, RoPE and the sigmoid of the attention gates, and converts the next inputs to bfp16.
+- Up to 4 runs at different steps are in progress. The CPU prepares the next step of one while the NPU computes another. With more than 256 tokens, a run contains up to two chunks.
+- The last layer, a short convolution, only has to leave the states after the last 6 tokens. Runs that do not contain these tokens end with the keys and values of layer 22, or with its output if the draft model needs it. The results do not change.
+- The weights for this program take 809 MB in addition to those of the other programs.
+
+### Up to 64 tokens
+
+Two vertically adjacent cores form a pair, and each weight transfer serves 32 tokens.
+
+- The weights arrive in the memory of the lower core. Both cores read them from there through shared memory, and each computes 16 tokens.
+- A core keeps only its own rows of the residual stream and the current input of the product.
+- After every 512 columns, two stages of memory tiles join the inputs from the 16 pairs and broadcast them to the 16 cores that work on the same tokens.
+- Weights are stored in blocks of 32 rows × 256 columns (4,608 bytes) with 4-bit values and bfloat16 scales. The load instructions of the core expand the values to 8 bits. This layout takes 816 MB in addition to the decode weights.
+- Two batches of 32 tokens are processed concurrently, one NPU run apart. While the NPU computes one batch, the CPU computes the attention of the other. The results are bit-identical to processing one batch at a time.
+
+## Context reuse
+
+`Engine.read()` compares its argument with the tokens in the context and processes only the tokens after the common prefix. If the context continues differently, the engine returns to the end of the previous `read()`.
+
+The KV cache needs no copy for this, because entries before the restored position stay valid. A short convolution depends on the previous 6 tokens. `read()` therefore saves the convolution states of the 13 layers (0.7 MB) and writes them back when it returns.
+
+The chat template of LFM3 removes the reasoning from earlier answers. With reasoning enabled, the engine processes the previous answer again without it.
+
+## Error detection
+
+After a failed memory access, the NPU can return wrong results while XRT reports success. The engine therefore verifies the results during inference with Freivalds' algorithm: for a matrix product y = W x, it compares a sum of the elements of y with random signs with the product of x and the same sum of the rows of W, which is computed when the model is loaded. One dot product on the CPU verifies all rows of a group.
+
+| Results | Verified part | Largest error in normal operation | Limit |
+|---|---|---:|---:|
+| Prefill with more than 64 tokens: projections and the output of the feed-forward block | Last 128 tokens: all 16 groups of rows for 4 tokens. Other chunks: one group for one token | 0.060 | 0.15 |
+| Prefill with more than 64 tokens: gated values of the feed-forward block | 240 of 7,680 channels, computed on the CPU | 0.081 | 0.2 |
+| Prefill with more than 64 tokens: attention | The heads of one key and value head for one token, computed on the CPU | 0.098 | 0.25 |
+| Prefill with up to 64 tokens: input projection of the attention layers | All rows for one token | 0.0001 | 0.005 |
+| Decode: input projection of the attention layers | All rows | 0.008 | 0.03 |
+| Output layer | All rows | 0.011 | 0.04 |
+| Output layer of `Engine.follow()` | All rows for one token | 0.006 | 0.02 |
+
+Errors are relative to the typical size of the sum. The largest values come from 8,096 prompts of JMMLU, GSM8K and other questions.
+
+If an error exceeds its limit or a run fails, `Engine` opens the NPU again, processes the tokens in the context again and repeats the call, up to twice. `Engine.recovered` counts these recoveries.
+
+In a test that shifted the weights of one pair of cores, the first forward pass detected all 100 cases. After recovery, the next 24 tokens were identical to those without the error in all 8 cases. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode and in prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
+
+## Numerics
+
+- The engine reads the Q4_0 weights of the GGUF file without requantization. Their scales are exactly representable in bfloat16.
+- The output layer for the NPU is quantized from Q6_K to four levels (−1.5, −0.5, 0.5, 1.5) times a scale for every 64 values, which is their root mean square. The recomputation on the CPU uses the Q6_K values unchanged.
+- Decode converts a 4-bit weight `q` to the bfloat16 value `128 + q` by combining it with `0x4300`. A correction from the sum of the inputs removes the offset.
+- Decode rounds the inputs of matrix products to bfloat16. Prefill with up to 64 tokens represents them as the sum of two bfp16 values, which share an exponent among 8 values and have 8-bit mantissas. Prefill with more than 64 tokens uses one bfp16 value, and the core rounds the products of the 4-bit weights and their scales to bfp16. All of them accumulate in float32.
+- The attention on the NPU uses bfp16 for queries, keys, values and attention weights. In the values, 8 consecutive positions share an exponent. The exponential function and the sigmoid of the feed-forward gates use bfloat16 instructions of the core.
+- Products of two float32 values are split into high and low bfloat16 parts.
+
+When it loads a model, the engine compares every stage of the first NPU run and the output layer with a float32 computation on the CPU. It stops with an error if the relative L2 error reaches 0.01. It also runs both prefill programs with the same 96 tokens and compares the values of the last attention layer, with a limit of 0.1.
+
+## Accuracy
+
+[`check_model.py`](../check_model.py) compares the logits with the LFM3 layers of transformers, computed in float32 with the weights of the same GGUF file. It uses four prompts of 19 to 442 tokens with 232 tokens generated greedily after them, and a context of 4,000 tokens with 40 generated tokens.
+
+| Processing | Positions | Same argmax | Relative L2 error of the 50 largest logits | Relative L2 error of all logits |
+|---|---|---:|---:|---:|
+| Decode only | 232 generated tokens | 232 / 232 | | |
+| Decode only | All 744 positions | 734 / 744 | | 0.21–0.24 (every 8th position) |
+| `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–30 tokens | 195 / 195 | 0.0010 | 0.23 |
+| Prefill, then decode | 41 positions from the end of the prompt with 442 tokens | 41 / 41 | 0.0049 | 0.21 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.0058 | 0.16 |
+
+Errors are medians per prompt. Most of the error of all logits comes from the approximation of the logits that are not recomputed. It uses 2-bit weights of the output layer, and 4-bit weights in `Engine.follow()` and at the end of a prefill with 66 tokens or more.
+
+Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. At the two positions with a different argmax, the reference logits of the two tokens differ by 0.75 and 0.45. The largest error of the 50 largest logits is 0.010 with the 442-token prompt and 0.13 in the context of 4,000 tokens.
+
+The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences with decode only are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
+
+### Benchmarks
+
+The table compares the number of correct answers with the original model without quantization: the BF16 weights of LFM3-1.7B, computed by transformers in float32. Greedy decoding, no repetition penalty, reasoning disabled.
+
+| Benchmark | Questions | Original model | HIJU | Difference (95% confidence interval) |
+|---|---:|---:|---:|---:|
+| JMMLU | 1,508 | 537 (35.6%) | 559 (37.1%) | +1.5 points (−0.4 to +3.3) |
+| GSM8K | 150 | 116 (77.3%) | 115 (76.7%) | −0.7 points (−6.4 to +5.1) |
+
+- **JMMLU**: every fifth of the 7,536 test questions, without examples. The answer is the choice from A to D with the largest logit. On all 7,536 questions, HIJU answers 2,904 correctly (38.5%).
+- **GSM8K**: the first 150 test questions. The last number of an answer of up to 512 tokens is graded.
+
+Neither difference is statistically significant. The lower end of the interval for JMMLU is −0.4 points. The interval for GSM8K is wide because of the small number of questions.
+
+**With DFlash2.** `Engine.follow()` computes the tokens of the answer instead of `Engine.step()`. The predictions do not affect which tokens are drawn. The two programs round differently, so the answers can differ.
+
+| Benchmark | Answers | Without DFlash2 | With DFlash2 | Difference (95% confidence interval) |
+|---|---:|---:|---:|---:|
+| JMMLU | 1,508 | 559 (37.1%) | 559 (37.1%) | 0 |
+| GSM8K | 150 | 115 (76.7%) | 114 (76.0%) | −0.7 points (−3.6 to +2.3) |
+| GSM8K, reasoning enabled | 300 | 283 (94.3%) | 275 (91.7%) | −2.7 points (−5.7 to +0.4) |
+
+- **JMMLU** only uses the logits after the prompt, which are the same.
+- **GSM8K with reasoning** uses the default sampling settings of `chat.py`, two random seeds for each of the 150 questions and up to 3,000 tokens per answer. The reasoning did not end within this limit in 6 answers without and 13 answers with DFlash2. They count as wrong.
+
+The differences are not statistically significant. At 10,306 positions of answers with reasoning, the average total variation distance between the sampling probabilities and those of a float32 computation with the same weights is 0.0022 for `Engine.step()` and 0.0015 for `Engine.follow()`.
+
+## Performance
+
+We ran LFM3-1.7B on a Ryzen AI 7 PRO 350 with 32 GB of memory, Windows 11 and NPU driver 32.0.20102.4480. The NPU ran in Performance mode.
+
+### Comparison
+
+All three configurations used the same Q4_0 GGUF file and a 4,096-token context. The [README](../README.md#performance) also reports the total time from the start of prompt processing to the end of generation.
+
+**Prefill time (ms)**
+
+Prefill starts when the engine receives the input tokens and ends when the logits for the first output token are ready. Each value is the median of six measurements at that input length. Each of the two rounds began with a warm-up and included three timed runs.
+
+| Input tokens | HIJU v0.1.0 | HIJU v0.1.0 + DFlash2 | Artlite 7fdc7cc |
+|---|---:|---:|---:|
+| 128 | 54.8 | 54.7 | 40.0 |
+| 512 | 89.2 | 92.3 | 78.3 |
+| 1,024 | 139.7 | 144.8 | 138.2 |
+| 3,500 | 438.8 | 458.0 | 480.1 |
+
+**Decode speed (tok/s)**
+
+Decode speed counts tokens generated per second after prefill. Each prompt ran twice with greedy decoding, reasoning disabled and no repetition penalty. Questions and summaries had a limit of 200 output tokens. Text correction produced 380 tokens and the code task reached the 900-token limit.
+
+| Task (input tokens) | HIJU v0.1.0 | HIJU v0.1.0 + DFlash2 | Artlite 7fdc7cc |
+|---|---:|---:|---:|
+| Short question (17–26) | 81 | 121 | 61 |
+| Summary (512) | 88 | 139 | 82 |
+| Summary (1,024) | 89 | 135 | 73 |
+| Summary (3,500) | 76 | 85 | 72 |
+| Typo correction (416) | 529 | 641 | 176 |
+| Attribute rename (986) | 1,110 | 1,100 | 196 |
+
+The code task asked the model to rename the Python attribute `last` to `previous`. All three configurations copied the input verbatim until they reached the 900-token limit. This row measures the speed of reproducing existing code.
+
+**CPU load (cores)**
+
+CPU load is the process CPU time divided by elapsed time across prefill and generation. A value of 0.5 means the process used half a CPU core on average.
+
+| Task (input tokens) | HIJU v0.1.0 | HIJU v0.1.0 + DFlash2 | Artlite 7fdc7cc |
+|---|---:|---:|---:|
+| Short question (17–26) | 0.46 | 1.02 | 0.11 |
+| Summary (512) | 0.67 | 1.27 | 0.13 |
+| Summary (1,024) | 0.83 | 1.52 | 0.14 |
+| Summary (3,500) | 1.06 | 1.87 | 0.12 |
+| Typo correction (416) | 1.15 | 1.41 | 0.14 |
+| Attribute rename (986) | 1.67 | 1.86 | 0.14 |
+
+### Speculative decoding with DFlash2
+
+We ran the same 42 prompts once with DFlash2 and once without it, using the default sampling settings in `chat.py` and a limit of 400 output tokens per answer. For each category, decode speed in tokens/s is the total number of generated tokens divided by total generation time. Parentheses show the lowest and highest speeds for individual answers.
+
+| Answer | Questions | Without DFlash2 | With DFlash2 | Tokens per forward pass with DFlash2 |
+|---|---:|---:|---:|---:|
+| Explanations in Japanese | 8 | 80 (78–82) | 99 (81–116) | 2.60 |
+| Explanations in English | 4 | 79 (75–82) | 137 (126–174) | 3.59 |
+| Code | 4 | 81 (78–84) | 191 (170–249) | 5.11 |
+| Summaries, prompts of 492–1,006 tokens | 3 | 85 (80–93) | 124 (122–126) | 3.58 |
+| Corrections, prompts of 416–986 tokens | 3 | 238 (145–465) | 552 (484–729) | 15.59 |
+| Questions in Japanese, reasoning enabled | 4 | 78 (75–81) | 139 (134–143) | 3.60 |
+| GSM8K, reasoning enabled | 8 | 97 (88–113) | 238 (171–394) | 6.19 |
+| MT-Bench, reasoning enabled | 8 | 80 (76–84) | 133 (114–179) | 3.56 |
+| All | 42 | 87 | 149 | 3.96 |
+
+- The CPU load is 0.5 cores without and 1.1 cores with DFlash2.
+- The number of tokens emitted per forward pass depends on the task. With DFlash2, the engine averaged 2.60 tokens per pass for Japanese explanations and 5.11 for code.
+- The draft model also processes the prompt before its first prediction. Prefill for 3,500 tokens took 438.8 ms with HIJU alone and 458.0 ms with DFlash2.
+
+### Conversations
+
+We followed a prompt of about 725 tokens with two short questions. On the second and third turns, `Engine.read()` reused the shared conversation history and processed only 24–39 new tokens per turn.
+
+| Reasoning | Turn | Tokens in the context | Tokens processed | Time (s) |
+|---|---:|---:|---:|---:|
+| Disabled | 1 | 726 | 726 | 0.12 |
+| Disabled | 2 | 785 | 25 | 0.04 |
+| Disabled | 3 | 844 | 24 | 0.04 |
+| Enabled | 1 | 725 | 725 | 0.12 |
+| Enabled | 2 | 764 | 39 | 0.05 |
+| Enabled | 3 | 802 | 38 | 0.05 |
+
+### Memory
+
+Loading the model with a context length of 4,096 reduced the free physical memory of the PC by 4.51 GB (10⁹ bytes).
