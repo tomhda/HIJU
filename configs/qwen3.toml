@@ -22,7 +22,7 @@ weights = ["https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698
 tokenizer = ["https://huggingface.co/Qwen/Qwen3-1.7B/resolve/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/tokenizer.json",
              "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"]
 # The archive with the kernels and engine.dll in the release
-prebuilt = ["HIJU-Qwen3-1.7B-win-x64.zip", "67da11e88e13f09273ca2e09fa233a404454180d4ec1b8c47f8cb0c8fe076389"]
+prebuilt = ["HIJU-Qwen3-1.7B-win-x64.zip", "6cdd019a24444a24bcc7d7813d05d7b8ea0f4351a42aeeeb61850883c7a1207d"]
 
 [chat]
 stops = [151645, 151643]                   # the tokens that end an answer

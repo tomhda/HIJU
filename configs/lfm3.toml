@@ -29,7 +29,7 @@ tokenizer = ["https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820
 draft = ["https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1c516a1e0ff077e0195bf860d2277/LFM3-1.7B-DFlash2-Q4_0.gguf",
          "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707"]
 # The archive with the kernels and engine.dll in the release
-prebuilt = ["HIJU-LFM3-1.7B-win-x64.zip", "965a7e2e9b75fe849f9f11575ef1249742dfdba89cd155c02f66063eaf65753c"]
+prebuilt = ["HIJU-LFM3-1.7B-win-x64.zip", "ef0f247e5b22708ce7c94667a3dd183f3732f983e851200f041ba7313ba04ed6"]
 
 [chat]
 stops = [124900]                           # the tokens that end an answer
