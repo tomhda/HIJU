@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-TESTS = ("conv_in", "conv_out", "ffn", "attn_in", "head", "prompt", "prefill")
+TESTS = ("conv_in", "conv_out", "ffn", "attn_in", "head", "prompt", "prefill", "attention")
 
 
 def token_ids(tokens, vocabulary):
@@ -17,7 +17,7 @@ def token_ids(tokens, vocabulary):
 
 
 # What guesses cost, as a number of single tokens. n: the tokens in the context
-SECOND = {"lfm3": lambda n: 0.02 + 6e-5 * n, "qwen3": lambda n: 0.06}  # a second token in step()
+SECOND = {"lfm3": lambda n: 0.02, "qwen3": lambda n: 0.06}  # a second token in step()
 FOLLOW = {"lfm3": lambda n, count: 1.75 + 0.012 * count + n * (2e-4 + 7e-6 * count),  # follow() with `count` guesses
           "qwen3": lambda n, count: 1.65 + 0.01 * count + n * (2e-4 + 3e-5 * count)}
 

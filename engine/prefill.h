@@ -4,6 +4,17 @@
 // A tile holds 8 tokens x 8 numbers; a residual is [16 of 8 tokens][256 of 8 numbers] tiles.
 #pragma once
 
+// Where the NPU finds the keys and values: bytes from one head of the keys, layer with attention and block of 32 positions to the next one. A block has
+// kKeyPieces pieces. npu/decode_graph.py has the same order. Every layer starts at a page: it can be a buffer inside the one of all layers.
+struct KeyPlaces {
+  size_t head, layer, block, bytes;
+  explicit KeyPlaces(int span) {
+    if (kSlides) layer = 20480, head = kAttentions * layer, block = kKv * head, bytes = size_t(span + 127) / 128 * 4 * block;
+    else block = kKeyPieces * kPieceBytes, layer = size_t(span + 255) / 256 * 8 * block, head = kAttentions * layer, bytes = kKv * head;
+  }
+  static constexpr int layer_at(int i) { return kConvolutions ? i * 2 + 2 : i; }  // the layer with attention i
+};
+
 class Prefill {
   static constexpr int kChunk = 128, kUnits = 5, kTile = 72;       // kUnits: runs at a time, of one chunk or two. kTile: bytes in bfp16
   enum { kConvolution, kQueries, kOutput, kAttention, kFeedForward, kSteps };
@@ -21,11 +32,9 @@ class Prefill {
                                          {"prefill_output", kPlanRows, 2, 5, 0, 2 * kPass, 0},
                                          {"prefill_attention", kPlanAttention, 2, 7, kFour, kFour + 2 * kPass, 4},
                                          {"prefill_feed_forward", kPlanGated, kBlocks, 5, kMany, kMany + 2 * kPass, kBlocks}};
-  // 32 keys, their values. In front of them for decoding in one run: what is left of the keys behind 8 bits
-  static constexpr int kKeyPieces = kOneRun ? 3 : 2;
-  static constexpr size_t kReadBytes = 2 * kPieceBytes, kLowBytes = (kKeyPieces - 2) * kPieceBytes;
+  static constexpr size_t kReadBytes = 2 * kPieceBytes;            // 32 keys, their values. In front of them is what is left of the keys behind 8 bits
   // build.py and npu/prefill_graph.py: the lengths of the keys (words) and the distance of the heads (bytes) that this class replaces
-  static constexpr uint32_t kLengthMark[2] = {101 * kReadBytes / 4, 107 * kReadBytes / 4}, kHeadMark = 131 * kKeyPieces * kPieceBytes;
+  static constexpr uint32_t kLengthMark[2] = {101 * kReadBytes / 4, 107 * kReadBytes / 4}, kHeadMark = (kSlides ? 56320 : 452736) * 4;
 
   struct Chunk {
     uint8_t *in[kSteps], *out[kSteps];
@@ -41,8 +50,8 @@ class Prefill {
     int two = 0;
   };
   struct Weights {
-    xrt::bo in, out, forward, keys;                                // keys: [kv head][32 positions][keys, values]
-    std::vector<xrt::bo> keys_from;                                // the same from a multiple of 128 positions on
+    xrt::bo in, out, forward;
+    std::vector<xrt::bo> keys_from;                                // the keys and values from a multiple of 128 positions on
     uint8_t* key_data = nullptr;
   };
 
@@ -50,9 +59,9 @@ class Prefill {
   double waited = 0;                                               // ms for the NPU, since the start of the last run()
 
   // span: positions in the keys and values of a head
-  // keys: [kv head][layer][layer_bytes(span)], shared with the decoder, or null
-  Prefill(xrt::device& device, const std::string& dir, Layer* layers, int span, Checks& checks, const xrt::bo* keys = nullptr)
-      : checks_(checks), device_(device), layers_(layers), span_(span), head_bytes_(keys ? kLayers * layer_bytes(span) : size_t(span + 31) / 32 * kKeyBytes) {
+  // keys: see KeyPlaces. The decoder uses the same ones
+  Prefill(xrt::device& device, const std::string& dir, Layer* layers, int span, Checks& checks, const xrt::bo& keys)
+      : checks_(checks), device_(device), layers_(layers), span_(span), places_(span), keys_(keys) {
     const xrt::xclbin bin(read_file(dir + "/prefill.xclbin"));
     context_ = xrt::hw_context(device_, device_.register_xclbin(bin));
     kernel_ = xrt::kernel(context_, bin.get_kernels().at(0).get_name());
@@ -84,15 +93,12 @@ class Prefill {
         w.forward.sync(XCL_BO_SYNC_BO_TO_DEVICE);
       }
       if (!layer.attention) continue;
-      w.keys = keys ? xrt::bo(*keys, keys->size() - l * layer_bytes(span), l * layer_bytes(span)) : buffer(kKv * head_bytes_, 2);
-      w.key_data = w.keys.map<uint8_t*>();
+      w.key_data = keys_.map<uint8_t*>() + attentions_++ * places_.layer;
       w.keys_from.resize(size_t(span) / kChunk + 1);
     }
   }
   ~Prefill() { settle(); }
 
-  static constexpr size_t kKeyBytes = kKeyPieces * kPieceBytes;    // for 32 positions
-  static size_t layer_bytes(int span) { return size_t(span + 255) / 256 * 8 * kKeyBytes; }  // a buffer inside another one starts at a page
   // The keys and values from `position` on will change. 8 values share an exponent, so the NPU needs those before `position` again.
   void forget(int position) {
     if (packed_ > position) packed_ = position / 8 * 8;
@@ -102,10 +108,11 @@ class Prefill {
     require(!failed_, "an NPU run failed before: open the engine again");
     for (; packed_ < position; packed_ = (packed_ / 8 + 1) * 8) {
 #pragma omp parallel for schedule(static)
-      for (int i = 0; i < kLayers * kKv; i++) {
-        clear_values(i / kKv, i % kKv, position, (packed_ / 8 + 1) * 8);
-        pack_keys(i / kKv, i % kKv, packed_ / 8);
-        const uint8_t* at = weights_[i / kKv].key_data + i % kKv * head_bytes_ + packed_ / 32 * kKeyBytes + packed_ / 8 % 4 * kTile;
+      for (int i = 0; i < kAttentions * kKv; i++) {
+        const int l = KeyPlaces::layer_at(i / kKv), kv = i % kKv;
+        clear_values(l, kv, position, (packed_ / 8 + 1) * 8);
+        pack_keys(l, kv, packed_ / 8);
+        const uint8_t* at = key_block(l, kv, packed_ / 32) + packed_ / 8 % 4 * kTile;
         for (int d = 0; d < 16 * kKeyPieces; d++) flush(at + d * 4 * kTile, kTile);
       }
     }
@@ -124,16 +131,8 @@ class Prefill {
   void run(const int* tokens, int count, int position, std::vector<float>* states, E embed, A angles, R remember, T attend, K keep, bool residuals) {
     require(!failed_, "an NPU run failed before: open the engine again");
     waited = 0;
-    if (kOneRun && packed_ < position) ready(position);
+    if (packed_ < position) ready(position);
     failed_ = true;                                                // until the end: after an error, runs may still use the buffers
-    for (; packed_ < position; packed_ = (packed_ / 8 + 1) * 8) {
-#pragma omp parallel for schedule(static)
-      for (int l = 0; l < kLayers; l++)
-        for (int k = 0; attends(l) && k < kKv; k++) pack_keys(l, k, packed_ / 8);
-    }
-    if (position && !kOneRun)
-      for (auto& w : weights_)
-        if (w.keys) w.keys.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     int start = position / 32 * 32, left = position % 32 + count;
     const int end = position + count, chunks = (left + kChunk - 1) / kChunk, units = std::max(std::min(chunks, 2), (chunks + 1) / 2);
     int twos = chunks - units, next = 0, step[kUnits];             // step: of 3 for each layer; -1: nothing left to do
@@ -213,8 +212,8 @@ class Prefill {
     int heads = 0;
     for (size_t i = 0; i < words.size(); i++) {
       for (uint32_t h = 1; h < kKv; h++)
-        if (words[i] == h * kHeadMark + kLowBytes) {
-          words[i] = static_cast<uint32_t>(h * head_bytes_ + kLowBytes);
+        if (words[i] == h * kHeadMark + kPieceBytes) {
+          words[i] = static_cast<uint32_t>(h * places_.head + kPieceBytes);
           heads++;
           break;
         }
@@ -538,7 +537,7 @@ class Prefill {
 #pragma omp for schedule(static)
       for (int i = 0; i < kKv * blocks; i++) pack_keys(l, i % kKv, first + i / kKv);
 #pragma omp for schedule(static)
-      for (int i = 0; i < kKv * ((blocks + 3) / 4); i++) flush(weights_[l].key_data + i % kKv * head_bytes_ + (first / 4 + i / kKv) * kKeyBytes, kKeyBytes);
+      for (int i = 0; i < kKv * ((blocks + 3) / 4); i++) flush(key_block(l, i % kKv, first / 4 + i / kKv), kKeyPieces * kPieceBytes);
     }
   }
   // Queries to gates of the tokens 8 i to 8 i + 7, as the NPU has written them
@@ -557,6 +556,7 @@ class Prefill {
   void clear_values(int l, int kv, int from, int to) {
     for (int t = from; t < to; t++) std::fill_n(&layers_[l].values[(size_t(kv) * span_ + t) * kHead], kHead, 0.f);
   }
+  uint8_t* key_block(int l, int kv, int block) { return weights_[l].key_data + kv * places_.head + block * places_.block; }
   static __m512 pair_of(const float* a, const float* b) { return _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(a)), _mm256_loadu_ps(b), 1); }
   // Keys and values of 8 positions: k [16 of 8 numbers][4 of 8 keys][8 keys][8], v [16 of 8 numbers][4 of 8 keys][8][8 keys]
   void pack_keys(int l, int kv, int eight) {
@@ -574,11 +574,10 @@ class Prefill {
         v = rest;
       }
     }
-    uint8_t* to = weights_[l].key_data + kv * head_bytes_ + eight / 4 * kKeyBytes + kLowBytes + eight % 4 * kTile;
+    uint8_t* to = key_block(l, kv, eight / 4) + kPieceBytes + eight % 4 * kTile;
     for (int d = 0; d < 16; d++, to += 4 * kTile) {
       for (int t = 0; t < 8; t += 2) {
-        const __m512 rest = put(to + t * 9, pair_of(k + t * kHead + d * 8, k + (t + 1) * kHead + d * 8));
-        if (kLowBytes) put(to - kLowBytes + t * 9, rest);
+        put(to - kPieceBytes + t * 9, put(to + t * 9, pair_of(k + t * kHead + d * 8, k + (t + 1) * kHead + d * 8)));
       }
       __m512 a[4], b[4];                                       // rows t and t + 4
       for (int t = 0; t < 4; t++) a[t] = pair_of(v + t * kHead + d * 8, v + (t + 4) * kHead + d * 8);
@@ -589,8 +588,8 @@ class Prefill {
       const __m512i one = _mm512_setr_epi32(0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27), two = _mm512_add_epi32(one, _mm512_set1_epi32(4));
       uint8_t* w = to + kPieceBytes;
       for (int i = 0; i < 4; i += 2) {
-        put(w + i * 9, _mm512_permutex2var_ps(c[i], one, c[i + 1]));
-        put(w + (i + 4) * 9, _mm512_permutex2var_ps(c[i], two, c[i + 1]));
+        const __m512 r = put(w + i * 9, _mm512_permutex2var_ps(c[i], one, c[i + 1])), s = put(w + (i + 4) * 9, _mm512_permutex2var_ps(c[i], two, c[i + 1]));
+        if (kKeyPieces == 4) put(w + kPieceBytes + i * 9, r), put(w + kPieceBytes + (i + 4) * 9, s);
       }
     }
   }
@@ -723,8 +722,8 @@ class Prefill {
       }
       unit.attention_code[unit.two].sync(XCL_BO_SYNC_BO_TO_DEVICE);
       xrt::bo& keys = w.keys_from[from / kChunk];
-      const size_t offset = from / 32 * kKeyBytes;
-      if (!keys) keys = offset ? xrt::bo(w.keys, w.keys.size() - offset, offset) : w.keys;
+      const size_t offset = w.key_data - keys_.map<uint8_t*>() + from / 32 * places_.block;
+      if (!keys) keys = xrt::bo(keys_, keys_.size() - offset, offset);
       run.set_arg(5, keys);
     }
     _mm_mfence();
@@ -736,7 +735,9 @@ class Prefill {
   xrt::device& device_;
   Layer* layers_;
   int span_, packed_ = 0;                                          // the keys and values before packed_ are ready for the NPU
-  size_t head_bytes_;
+  int attentions_ = 0;                                             // while the layers are packed
+  const KeyPlaces places_;
+  xrt::bo keys_;
   bool failed_ = false;
   xrt::hw_context context_;
   xrt::kernel kernel_;

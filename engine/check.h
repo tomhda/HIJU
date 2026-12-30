@@ -40,7 +40,7 @@ class RowSums {
       size_[g] = std::sqrt(s / columns_);
     }
   }
-  void read(const Rows& rows) {                                    // Q4_0
+  void read(const Rows& rows, const float* factors = nullptr) {    // Q4_0. factors: of the rows
     start(rows.size(), static_cast<int>(half_columns(rows)));
 #pragma omp parallel for schedule(static)
     for (int g = 0; g < kGroups; g++)
@@ -48,6 +48,7 @@ class RowSums {
         for (int b = 0; b < columns_; b += 32) {
           alignas(64) float v[32];
           unpack4(rows[r] + b / 32 * 18, v);
+          for (int i = 0; factors && i < 32; i++) v[i] *= factors[r];
           add(r, b, v, 32);
         }
     finish();

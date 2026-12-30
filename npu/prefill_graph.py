@@ -4,11 +4,11 @@ A column has one stream of weights, which goes to both pairs. With two chunks, e
 chunk, each pair takes its own half of the stream. x is broadcast from the memory tiles, which keep it for all passes of a step: for the pairs
 of a chunk, sets 0 to 2 (of 16 tokens) of the first cores, those of the second cores, and set 3 of both. The instruction streams share one xclbin:
     product CHUNKS PASSES      the products with 2,048 columns and PASSES * 1,024 rows
-    attention CHUNKS HEADS PIECES KEYS...  the attention and the output projection. HEADS: of the keys. KEYS: groups of 32 keys for each chunk.
-                               PIECES: in the memory for 32 keys. The last two of them are read
+    attention CHUNKS HEADS HEAD BLOCK KEYS...  the attention and the output projection. HEADS: of the keys. KEYS: groups of 32 keys for each chunk.
+                               HEAD, BLOCK: words from a head and from 32 keys to the next ones. The second and third piece of a block are read
     feed_forward CHUNKS BLOCKS the feed-forward block with BLOCKS * 512 channels
-Arguments of a run: A weights [16][pass][512 columns][4 pieces], B plans and x, C keys and values [HEADS][32 keys][PIECES], D results.
-The host writes the lengths and the distance of the heads in C into the instruction stream (prefill.h): KEYS and STRIDE only mark the places."""
+Arguments of a run: A weights [16][pass][512 columns][4 pieces], B plans and x, C keys and values as in decode_graph.py, D results.
+The host writes the lengths and the distance of the heads in C into the instruction stream (prefill.h): KEYS and HEAD only mark the places."""
 import sys
 import numpy as np
 from aie.extras.context import mlir_mod_ctx
@@ -22,7 +22,6 @@ IN, OUT, DMA = DMAChannelDir.S2MM, DMAChannelDir.MM2S, WireBundle.DMA
 COLUMNS, PAIRS = 8, 16
 PIECE, PART, RESULT = 1152, 288, 576  # words, as in layout.h: weights or x of 256 columns, x of 32 columns and 32 tokens, a buffer of results
 HALF = PART // 2                     # x of 32 columns and 16 tokens
-STRIDE = 131                         # 32 keys each. No other offset in these streams is a multiple of this distance: prefill.h searches for it
 STACK = 0x800
 HUBS = 1, 2, 3, 4, 5, 6              # columns of the memory tiles for x: [chunk][first cores, second cores, set 3 of both]
 SETS = 3, 3, 2
@@ -225,7 +224,7 @@ with mlir_mod_ctx() as ctx:
                 start(wide)
                 wait(rows)
             else:                                                  # B: [chunk][16][plan, 2 x (gates, queries)]. D: [chunk]{[16][plan, x], [16] results}
-                heads, pieces, *keys = shape
+                heads, head, block, *keys = shape
                 size, before = PAIRS * (5 * PIECE + 16 * RESULT), None
                 for c in range(chunks):
                     received = [tasks(f"r{i}", [(D, c * size + (i * 5 + 1) * PIECE + p * 2 * PART, [2, 2, PART], [PART, 4 * PART, 1], BdIteration(2, 8 * PART))], 2, True)
@@ -235,8 +234,7 @@ with mlir_mod_ctx() as ctx:
                         at = (c * PAIRS + 2 * i) * 7 * PIECE
                         sent.append(tasks(f"w{i}", [line(B, at, PIECE)]))
                         sent.append(tasks(f"w{i}", [(B, at + PIECE, [2, 6, RESULT], [7 * PIECE, RESULT, 1], BdIteration(2, 3 * PIECE)),
-                                                    line(C, i * heads // COLUMNS * STRIDE * 2 * PIECE, keys[c] * 2 * PIECE) if pieces == 2 else
-                                                    (C, (i * heads // COLUMNS * STRIDE * pieces + pieces - 2) * PIECE, [keys[c], 4, PIECE // 2], [pieces * PIECE, PIECE // 2, 1], None)], 2))
+                                                    (C, i * heads // COLUMNS * head + PIECE, [keys[c], 4, PIECE // 2], [block, PIECE // 2, 1], None)], 2))
                     start(received, sent)
                     if before:
                         wait(before[0])

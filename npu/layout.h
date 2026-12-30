@@ -24,7 +24,7 @@ struct Stage {
   int32_t stages;       // init only
   int32_t sends = 1;    // blocks of 32 rows that a core sends after each round. 2: the weights have 2 bits and the products 64 rows
   int32_t shift = 0;    // the plain part continues with the offsets of the weights, see below
-  int32_t attention = 0; // the streamed part is followed by the attention, see attention.h
+  int32_t attention = 0; // the streamed part is followed by the attention: 1 of all tokens, 2 with a window
   int32_t pad;
 };
 enum { kNothing, kResidual, kShortConv };
@@ -36,17 +36,20 @@ constexpr int kTailConv = 1024, kTailState = 1024 + 3584;   // convolution: [7][
 
 // Decoding in one run: the init chunk of a token also has its rotary embedding, and the streamed products of the queries, keys and values are followed
 // by a chunk for the attention, then by `pieces` chunks of keys and values. position: of the first token; the memory has the ones before it.
-constexpr int kInitTurn = 64;
+// pieces, from: for the attention of all tokens and for the one with a window. from: the position where the keys and values start
+// The attention of all tokens rotates half of the numbers in LFM3. Its angles are behind those of the other one.
+constexpr int kInitTurn = 64, kAngles = kSlides ? 64 + 32 : 64;
 struct Turn {
-  int32_t pieces, position, pad[14];
-  float cos[64], sin[64];
+  int32_t pieces[2], from[2], position, pad[11];
+  float cos[kAngles], sin[kAngles];
 };
 static_assert(kInitTurn + sizeof(Turn) <= kInitBody);
-constexpr int kAttentionRounds = kHeads / kKv * kHead / 32;  // result rounds: 32 numbers of a query head from each core, half of the sum
+constexpr int kAttentionRounds = kHeads / kKv * kHead / 32;  // result rounds: 32 numbers of a query head from each core, a part of the sum
+constexpr int kShare = kCores / kKv;                        // cores for a head of the keys
 struct AttentionTail {
   Stage next;
   float query[kHead], key[kHead];               // norm weights with the factors of the scores and of the keys
-  float shift[kHead], first_key[kHead], first_value[kHead];
+  float shift[kHead], first_key[kHead], first_value[kHead];  // see kFirstApart
 };
 // x buffers. Sums are -136 * sum(32 inputs).
 constexpr int kNarrowX = 256, kNarrowBytes = 256 + 4096;                     // sums[64], x[2048]

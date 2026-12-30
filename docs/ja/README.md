@@ -1,6 +1,6 @@
 # HIJU
 
-AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)と[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
+HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)と[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
 
 [English](../../README.md) · [仕組み](how-it-works.md)
 
@@ -16,35 +16,36 @@ Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電�
 
 | トークン数 | HIJU<br>NPU | [Artlite](https://github.com/artlite-project/artlite) 7fdc7cc<br>NPU | FastFlowLM 1.0.18<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>内蔵 GPU（Vulkan） |
 |---:|---:|---:|---:|---:|---:|
-| 128 | 55 ms<br>2,340 tok/s | **40 ms**<br>3,200 tok/s | 71 ms<br>1,790 tok/s | 517 ms<br>248 tok/s | 192 ms<br>667 tok/s |
-| 512 | 89 ms<br>5,740 tok/s | **78 ms**<br>6,540 tok/s | 83 ms<br>6,170 tok/s | 1,919 ms<br>267 tok/s | 592 ms<br>865 tok/s |
-| 1,024 | 140 ms<br>7,330 tok/s | 138 ms<br>7,410 tok/s | **131 ms**<br>7,800 tok/s | 3,880 ms<br>264 tok/s | 1,171 ms<br>874 tok/s |
-| 3,500 | **439 ms**<br>7,980 tok/s | 480 ms<br>7,290 tok/s | 476 ms<br>7,350 tok/s |  |  |
+| 128 | 56 ms<br>2,290 tok/s | **40 ms**<br>3,200 tok/s | 71 ms<br>1,790 tok/s | 517 ms<br>248 tok/s | 192 ms<br>667 tok/s |
+| 512 | 93 ms<br>5,510 tok/s | **78 ms**<br>6,540 tok/s | 83 ms<br>6,170 tok/s | 1,919 ms<br>267 tok/s | 592 ms<br>865 tok/s |
+| 1,024 | 141 ms<br>7,270 tok/s | 138 ms<br>7,410 tok/s | **131 ms**<br>7,800 tok/s | 3,880 ms<br>264 tok/s | 1,171 ms<br>874 tok/s |
+| 3,500 | **448 ms**<br>7,820 tok/s | 480 ms<br>7,290 tok/s | 476 ms<br>7,350 tok/s |  |  |
 
 **入力から生成完了までの時間と生成速度**
 
-各欄の上段は入力処理を含む合計時間、下段は生成中の速度を示す。DFlash2 を使って 512 トークンの文書を 200 トークンに要約した場合、合計時間は平均 1.52 秒、生成速度は 139 トークン/秒だった。
+各欄の上段は入力処理を含む合計時間、下段は生成中の速度を示す。DFlash2 を使って 512 トークンの文書を 200 トークンに要約した場合、合計時間は平均 1.54 秒、生成速度は 138 トークン/秒だった。
 
 | プロンプト | 回答 | HIJU | HIJU<br>+ DFlash2 | Artlite 7fdc7cc | FastFlowLM 1.0.18 | FastFlowLM 1.0.18<br>+ DSpark |
 |---|---|---:|---:|---:|---:|---:|
-| 17〜26 トークンの質問 | 説明文 200 トークン | 2.49 秒<br>81 tok/s | **1.66 秒**<br>121 tok/s | 3.31 秒<br>61 tok/s | 4.71 秒<br>44 tok/s | 5.41 秒<br>38 tok/s |
-| 512 トークンの文書 | 要約 200 トークン | 2.35 秒<br>88 tok/s | **1.52 秒**<br>139 tok/s | 2.50 秒<br>82 tok/s | 4.57 秒<br>44 tok/s | 5.11 秒<br>40 tok/s |
-| 1,024 トークンの文書 | 要約 200 トークン | 2.38 秒<br>89 tok/s | **1.62 秒**<br>135 tok/s | 2.88 秒<br>73 tok/s | 4.69 秒<br>44 tok/s | 5.83 秒<br>35 tok/s |
-| 3,500 トークンの文書 | 要約 200 トークン | 3.04 秒<br>76 tok/s | **2.80 秒**<br>85 tok/s | 3.27 秒<br>72 tok/s | 5.26 秒<br>41 tok/s | 5.35 秒<br>41 tok/s |
-| 誤字修正（416 トークン） | 380 トークン | 0.79 秒<br>529 tok/s | **0.67 秒**<br>641 tok/s | 2.23 秒<br>176 tok/s | 8.64 秒<br>44 tok/s | 10.74 秒<br>36 tok/s |
-| コードの属性名変更（986 トークン） | 900 トークン | **0.95 秒**<br>1,110 tok/s | **0.96 秒**<br>1,100 tok/s | 4.73 秒<br>196 tok/s | 21.31 秒<br>42 tok/s | 14.89 秒<br>61 tok/s |
+| 17〜26 トークンの質問 | 説明文 200 トークン | 2.46 秒<br>82 tok/s | **1.69 秒**<br>120 tok/s | 3.31 秒<br>61 tok/s | 4.71 秒<br>44 tok/s | 5.41 秒<br>38 tok/s |
+| 512 トークンの文書 | 要約 200 トークン | 2.35 秒<br>89 tok/s | **1.54 秒**<br>138 tok/s | 2.50 秒<br>82 tok/s | 4.57 秒<br>44 tok/s | 5.11 秒<br>40 tok/s |
+| 1,024 トークンの文書 | 要約 200 トークン | 2.23 秒<br>95 tok/s | **1.75 秒**<br>125 tok/s | 2.88 秒<br>73 tok/s | 4.69 秒<br>44 tok/s | 5.83 秒<br>35 tok/s |
+| 3,500 トークンの文書 | 要約 200 トークン | **2.61 秒**<br>92 tok/s | 2.91 秒<br>82 tok/s | 3.27 秒<br>72 tok/s | 5.26 秒<br>41 tok/s | 5.35 秒<br>41 tok/s |
+| 誤字修正（416 トークン） | 380 トークン | 0.79 秒<br>536 tok/s | **0.68 秒**<br>638 tok/s | 2.23 秒<br>176 tok/s | 8.64 秒<br>44 tok/s | 10.74 秒<br>36 tok/s |
+| コードの属性名変更（986 トークン） | 900 トークン | **0.98 秒**<br>1,070 tok/s | **0.99 秒**<br>1,060 tok/s | 4.73 秒<br>196 tok/s | 21.31 秒<br>42 tok/s | 14.89 秒<br>61 tok/s |
 
-コードの課題では、Python の属性名 `last` を `previous` に変更するよう指示した。HIJU はどちらの設定でも、出力上限の 900 トークンまで入力のコードをそのまま返した。表の 0.95 秒と 0.96 秒は、コードを書き写すのにかかった時間を示す。
+コードの課題では、Python の属性名 `last` を `previous` に変更するよう指示した。HIJU はどちらの設定でも、出力上限の 900 トークンまで入力のコードをそのまま返した。表の 0.98 秒と 0.99 秒は、コードを書き写すのにかかった時間を示す。
 
 **測定条件**
 
 - HIJU と Artlite は各プロンプトを 2 回ずつ実行した。すべて temperature 0 で実行し、思考モードと繰り返しペナルティを無効にした。回答が 200 トークン未満で終了した場合は、生成速度をもとに 200 トークン分の所要時間に換算した。
-- HIJU では [`--draft`](#使い方) で DFlash2 を使った投機的デコードを有効にできる。平均 CPU 負荷は HIJU 単体で 0.8 コア、DFlash2 併用時で 1.4 コア、Artlite で 0.1 コアだった。
-- FastFlowLM は `lfm3:1.7b`、DSpark 併用時は `lfm3-dspark:1.7b` を使用した。同じ PC で別の時間帯に測定し、2 つ目の表は各プロンプトを 3 回実行した中央値を示す。時間は API の応答に含まれる値から算出した。
+- HIJU では [`--draft`](#使い方) で DFlash2 を使った投機的デコードを有効にできる。平均 CPU 負荷は HIJU 単体で 0.5 コア、DFlash2 併用時で 1.4 コア、Artlite で 0.1 コアだった。
+- FastFlowLM は `lfm3:1.7b`、DSpark 併用時は `lfm3-dspark:1.7b` を使用した。2 つ目の表は各プロンプトを 3 回実行した中央値を示す。時間は API の応答に含まれる値から算出した。
+- HIJU、Artlite、FastFlowLM は、同じ PC で別の時間帯に測定した。
 
 ### Qwen3-1.7B
 
-同じ PC で、HIJU と FastFlowLM を交互に測定した。NPU の電源モードは Performance。HIJU は Q4_0 形式の GGUF ファイル、FastFlowLM は `qwen3:1.7b` 用の独自形式のファイルを使用した。
+同じ PC で、HIJU と FastFlowLM を別の時間帯に測定した。NPU の電源モードは Performance。HIJU は Q4_0 形式の GGUF ファイル、FastFlowLM は `qwen3:1.7b` 用の独自形式のファイルを使用した。
 
 **入力処理（prefill）**
 
@@ -52,11 +53,11 @@ Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電�
 
 | トークン数 | HIJU<br>NPU | FastFlowLM 1.0.18<br>NPU |
 |---:|---:|---:|
-| 23〜33 | **37 ms**<br>758 tok/s | 527 ms<br>55 tok/s |
-| 128 | **71 ms**<br>1,800 tok/s | 551 ms<br>234 tok/s |
-| 512 | **114 ms**<br>4,510 tok/s | 852 ms<br>602 tok/s |
-| 1,024 | **195 ms**<br>5,250 tok/s | 1,184 ms<br>866 tok/s |
-| 3,000 | **609 ms**<br>4,930 tok/s | 2,184 ms<br>1,370 tok/s |
+| 23〜33 | **37 ms**<br>760 tok/s | 527 ms<br>55 tok/s |
+| 128 | **69 ms**<br>1,850 tok/s | 551 ms<br>234 tok/s |
+| 512 | **112 ms**<br>4,560 tok/s | 852 ms<br>602 tok/s |
+| 1,024 | **190 ms**<br>5,390 tok/s | 1,184 ms<br>866 tok/s |
+| 3,000 | **581 ms**<br>5,160 tok/s | 2,184 ms<br>1,370 tok/s |
 
 **入力から生成完了までの時間と生成速度**
 
@@ -64,11 +65,11 @@ Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電�
 
 | プロンプト | 回答 | HIJU | FastFlowLM 1.0.18 |
 |---|---|---:|---:|
-| 23〜33 トークンの質問 | 説明文 200 トークン | **2.73 秒**<br>74 tok/s | 4.73 秒<br>47 tok/s |
-| 128 トークンの文書 | 要約 200 トークン | **2.80 秒**<br>73 tok/s | 5.01 秒<br>46 tok/s |
-| 512 トークンの文書 | 要約 200 トークン | **2.92 秒**<br>71 tok/s | 5.31 秒<br>45 tok/s |
-| 1,024 トークンの文書 | 要約 200 トークン | **3.12 秒**<br>68 tok/s | 5.92 秒<br>42 tok/s |
-| 3,000 トークンの文書 | 要約 200 トークン | **4.15 秒**<br>56 tok/s | 7.96 秒<br>34 tok/s |
+| 23〜33 トークンの質問 | 説明文 200 トークン | **2.69 秒**<br>75 tok/s | 4.73 秒<br>47 tok/s |
+| 128 トークンの文書 | 要約 200 トークン | **2.73 秒**<br>75 tok/s | 5.01 秒<br>46 tok/s |
+| 512 トークンの文書 | 要約 200 トークン | **2.85 秒**<br>73 tok/s | 5.31 秒<br>45 tok/s |
+| 1,024 トークンの文書 | 要約 200 トークン | **3.07 秒**<br>69 tok/s | 5.92 秒<br>42 tok/s |
+| 3,000 トークンの文書 | 要約 200 トークン | **4.04 秒**<br>58 tok/s | 7.96 秒<br>34 tok/s |
 
 どちらの表も、英語と日本語のプロンプトを 2 回ずつ実行した 4 回の中央値。temperature 0 で実行し、思考モードとトークンの予測を無効にした。HIJU の生成中の平均 CPU 負荷は 0.2〜0.3 コアだった。
 

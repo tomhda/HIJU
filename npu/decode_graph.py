@@ -1,10 +1,15 @@
-"""Decoding with one run for all layers: the cores of graph.py, with the attention on them (decode.cc).
+"""Decoding with one run for all layers (decode.cc). Two sets of 16 cores compute one token each.
 
-The stream of a core alternates between the weights and the keys and values of the context: [init, queries to values of layer 0], then for every layer its keys
-and values and [output projection, feed-forward block, queries to values of the next layer]. Two tasks repeat a chain of two descriptors for that,
-and each repetition moves on by a layer. The first layers have offsets behind their weights (kShifts in layout.h), so their parts are longer.
-Arguments of a run: A weights [16 streams], B keys and values [heads][layers][32 positions][3 pieces], D results [2 tokens].
-The host writes the length and the distance of the layers in B into the instruction stream (engine.cpp): PIECES and STRIDE only mark the places."""
+Core i of both sets receives stream i: weights and tail chunks. The cores of a set are in groups of four, which gather their results
+for the memory tile. From there, all results go to every core of the set and to the host.
+The stream of a core alternates between the weights and the keys and values of the context: [init, stages up to the first attention], then for every
+layer with attention its keys and values and [output projection, feed-forward block, the stages up to the next attention]. A task repeats a chain of
+descriptors for that, and each repetition moves on by a layer (Qwen3) or by two of them (LFM3: one with all tokens, one with a window).
+Arguments of a run: A weights [16 streams], B keys and values, D results [2 tokens].
+    Qwen3  B: [heads][layers][32 positions][3 pieces]. The first layers have offsets behind their weights (kShifts in layout.h), so their parts are longer.
+    LFM3   B: [32 positions][heads][layers with attention][4 pieces and a gap]. A distance in a descriptor is at most 2^20 words. So a part of the
+           weights is six blocks, and the blocks of five parts take turns in the memory: see Run::chunk() in engine.cpp.
+The host writes the lengths and some places in B into the instruction stream (engine.cpp): PIECES, WINDOW, STRIDE and START only mark them."""
 import sys
 import numpy as np
 from aie.extras.context import mlir_mod_ctx
@@ -14,14 +19,19 @@ from aie.dialects.aie import *
 from aie.dialects.aiex import *
 from aie.helpers.dialects.scf import _for as loop
 
-layers, shifted, last, rounds, stride = map(int, sys.argv[1:6])  # layers, those with offsets, chunks behind the last keys, result rounds, chunks between the streams
+model, (last, rounds, stride) = sys.argv[1], map(int, sys.argv[2:5])  # chunks behind the last keys, result rounds, chunks between the streams
 i32 = lambda n: np.ndarray[(n,), np.dtype[np.int32]]
 f32 = lambda n: np.ndarray[(n,), np.dtype[np.float32]]
 P, C = ObjectFifoPort.Produce, ObjectFifoPort.Consume
 CORES, GROUP, SETS = 16, 4, 2
-W, BLOCK, STATE, NARROW, WIDE = 2304, 64, 208, 1088, 4096        # words, as in layout.h and decode.cc
-FIRST, NEXT, OFFSETS = 37, 195, 4                                # chunks before the first keys, between those of two layers, more of them with offsets
-PIECES, STRIDE, KEYS = 102, 131, 3456                            # of 32 positions. KEYS: words for them
+W, BLOCK, STATE, NARROW, WIDE = 2304, 64, 208 if model == "qwen3" else 304, 1088, 4096  # words, as in layout.h and decode.cc
+# FIRST, NEXT: chunks before the first keys, between those of two layers. PIECES, WINDOW, STRIDE, START: marks, in units of 32 positions
+PIECES, WINDOW, STRIDE, START = 102, 106, 131, 137
+if model == "qwen3":
+    LAYERS, SHIFTED, FIRST, NEXT, OFFSETS, KEYS = 28, 3, 37, 195, 4, 3456  # SHIFTED: layers with offsets, OFFSETS: their chunks. KEYS: words for 32 positions
+else:
+    HEADS, LAYERS, FIRST, NEXT, KEYS, STEP = 4, 11, 527, 474, 4608, 5120   # STEP: KEYS with the gap
+    PARTS, TURNS = 6, (LAYERS - 1) // 2                                    # blocks of a part of the weights, parts that take turns
 
 with mlir_mod_ctx() as ctx:
     @device(AIEDevice.npu2)
@@ -112,17 +122,26 @@ with mlir_mod_ctx() as ctx:
 
             line = lambda buffer, offset, words: (buffer, offset, [1, 1, words], [0, 0, 1], words)
             done = [task(f"every{s}", [line(D, s * results, results)], token=True) for s in range(SETS)]
+
+            def qwen3(i, at):                                    # two cores share a head: each one takes every other block of 32 positions
+                keys = lambda layer: (B, ((i // 2 * LAYERS + layer) * STRIDE + i % 2) * KEYS, [PIECES, 6, KEYS // 6], [2 * KEYS, KEYS // 6, 1], STRIDE * KEYS)
+                for layer, count, chunks in (0, SHIFTED, NEXT + OFFSETS), (SHIFTED, LAYERS - 1 - SHIFTED, NEXT):
+                    task(f"w{i}", [keys(layer), line(A, at, chunks * W)], count)
+                    at += count * chunks * W
+                task(f"w{i}", [keys(LAYERS - 1), line(A, at, last * W)])
+
+            def lfm3(i, at):                                     # four cores share a head: each one takes every fourth block of 32 positions
+                around = HEADS * LAYERS * STEP                   # from 32 positions to the next ones
+                keys = lambda layer: (B, i % 4 * around + (i // 4 * LAYERS + layer) * STEP + layer % 2 * START * around,
+                                      [WINDOW if layer % 2 else PIECES, 8, KEYS // 8], [4 * around, KEYS // 8, 1], 2 * STEP)
+                block = NEXT // PARTS * W
+                part = lambda k: (A, at + k * TURNS * NEXT * W, [PARTS, block // 576, 576], [TURNS * block, 576, 1], block)
+                task(f"w{i}", [keys(0), part(0), keys(1), part(1)], TURNS)
+                task(f"w{i}", [keys(LAYERS - 1), line(A, at + (LAYERS - 1) * NEXT * W, last * W)])
+
             for i in range(CORES):
-                # Two cores share a head: each one takes every other block of 32 positions.
-                keys = lambda layer: (B, ((i // 2 * layers + layer) * STRIDE + i % 2) * KEYS, [PIECES, 6, KEYS // 6], [2 * KEYS, KEYS // 6, 1], STRIDE * KEYS)
-                at = i * step
-                task(f"w{i}", [line(A, at, FIRST * W)])
-                at += FIRST * W
-                for layer, count, chunks in (0, shifted, NEXT + OFFSETS), (shifted, layers - 1 - shifted, NEXT):
-                    if count:
-                        task(f"w{i}", [keys(layer), line(A, at, chunks * W)], count)
-                        at += count * chunks * W
-                task(f"w{i}", [keys(layers - 1), line(A, at, last * W)])
+                task(f"w{i}", [line(A, i * step, FIRST * W)])
+                (qwen3 if model == "qwen3" else lfm3)(i, i * step + FIRST * W)
             for t in done:
                 dma_await_task(t)
 

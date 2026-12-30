@@ -1,6 +1,6 @@
 # HIJU
 
-HIJU is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) and [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF), and loads Q4_0 GGUF files directly.
+HIJU (飛鷲, "soaring eagle") is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) and [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF), and loads Q4_0 GGUF files directly.
 
 [日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md)
 
@@ -16,35 +16,36 @@ Each cell shows the time to process the prompt and the corresponding input token
 
 | Tokens | HIJU<br>NPU | [Artlite](https://github.com/artlite-project/artlite) 7fdc7cc<br>NPU | FastFlowLM 1.0.18<br>NPU | llama.cpp b13721<br>CPU | llama.cpp b13721<br>integrated GPU (Vulkan) |
 |---:|---:|---:|---:|---:|---:|
-| 128 | 55 ms<br>2,340 tok/s | **40 ms**<br>3,200 tok/s | 71 ms<br>1,790 tok/s | 517 ms<br>248 tok/s | 192 ms<br>667 tok/s |
-| 512 | 89 ms<br>5,740 tok/s | **78 ms**<br>6,540 tok/s | 83 ms<br>6,170 tok/s | 1,919 ms<br>267 tok/s | 592 ms<br>865 tok/s |
-| 1,024 | 140 ms<br>7,330 tok/s | 138 ms<br>7,410 tok/s | **131 ms**<br>7,800 tok/s | 3,880 ms<br>264 tok/s | 1,171 ms<br>874 tok/s |
-| 3,500 | **439 ms**<br>7,980 tok/s | 480 ms<br>7,290 tok/s | 476 ms<br>7,350 tok/s |  |  |
+| 128 | 56 ms<br>2,290 tok/s | **40 ms**<br>3,200 tok/s | 71 ms<br>1,790 tok/s | 517 ms<br>248 tok/s | 192 ms<br>667 tok/s |
+| 512 | 93 ms<br>5,510 tok/s | **78 ms**<br>6,540 tok/s | 83 ms<br>6,170 tok/s | 1,919 ms<br>267 tok/s | 592 ms<br>865 tok/s |
+| 1,024 | 141 ms<br>7,270 tok/s | 138 ms<br>7,410 tok/s | **131 ms**<br>7,800 tok/s | 3,880 ms<br>264 tok/s | 1,171 ms<br>874 tok/s |
+| 3,500 | **448 ms**<br>7,820 tok/s | 480 ms<br>7,290 tok/s | 476 ms<br>7,350 tok/s |  |  |
 
 **End-to-end time and decode speed**
 
-The first line in each cell includes both prompt processing and generation. The second line measures generation alone. For example, HIJU with DFlash2 took 1.52 seconds to produce a 200-token summary of a 512-token document, with a decode speed of 139 tokens/s.
+The first line in each cell includes both prompt processing and generation. The second line measures generation alone. For example, HIJU with DFlash2 took 1.54 seconds to produce a 200-token summary of a 512-token document, with a decode speed of 138 tokens/s.
 
 | Prompt | Answer | HIJU | HIJU<br>+ DFlash2 | Artlite 7fdc7cc | FastFlowLM 1.0.18 | FastFlowLM 1.0.18<br>+ DSpark |
 |---|---|---:|---:|---:|---:|---:|
-| Question, 17–26 tokens | Explanation, 200 tokens | 2.49 s<br>81 tok/s | **1.66 s**<br>121 tok/s | 3.31 s<br>61 tok/s | 4.71 s<br>44 tok/s | 5.41 s<br>38 tok/s |
-| Document, 512 tokens | Summary, 200 tokens | 2.35 s<br>88 tok/s | **1.52 s**<br>139 tok/s | 2.50 s<br>82 tok/s | 4.57 s<br>44 tok/s | 5.11 s<br>40 tok/s |
-| Document, 1,024 tokens | Summary, 200 tokens | 2.38 s<br>89 tok/s | **1.62 s**<br>135 tok/s | 2.88 s<br>73 tok/s | 4.69 s<br>44 tok/s | 5.83 s<br>35 tok/s |
-| Document, 3,500 tokens | Summary, 200 tokens | 3.04 s<br>76 tok/s | **2.80 s**<br>85 tok/s | 3.27 s<br>72 tok/s | 5.26 s<br>41 tok/s | 5.35 s<br>41 tok/s |
-| Typo correction, 416 tokens | 380 tokens | 0.79 s<br>529 tok/s | **0.67 s**<br>641 tok/s | 2.23 s<br>176 tok/s | 8.64 s<br>44 tok/s | 10.74 s<br>36 tok/s |
-| Attribute rename, 986 tokens | 900 tokens | **0.95 s**<br>1,110 tok/s | **0.96 s**<br>1,100 tok/s | 4.73 s<br>196 tok/s | 21.31 s<br>42 tok/s | 14.89 s<br>61 tok/s |
+| Question, 17–26 tokens | Explanation, 200 tokens | 2.46 s<br>82 tok/s | **1.69 s**<br>120 tok/s | 3.31 s<br>61 tok/s | 4.71 s<br>44 tok/s | 5.41 s<br>38 tok/s |
+| Document, 512 tokens | Summary, 200 tokens | 2.35 s<br>89 tok/s | **1.54 s**<br>138 tok/s | 2.50 s<br>82 tok/s | 4.57 s<br>44 tok/s | 5.11 s<br>40 tok/s |
+| Document, 1,024 tokens | Summary, 200 tokens | 2.23 s<br>95 tok/s | **1.75 s**<br>125 tok/s | 2.88 s<br>73 tok/s | 4.69 s<br>44 tok/s | 5.83 s<br>35 tok/s |
+| Document, 3,500 tokens | Summary, 200 tokens | **2.61 s**<br>92 tok/s | 2.91 s<br>82 tok/s | 3.27 s<br>72 tok/s | 5.26 s<br>41 tok/s | 5.35 s<br>41 tok/s |
+| Typo correction, 416 tokens | 380 tokens | 0.79 s<br>536 tok/s | **0.68 s**<br>638 tok/s | 2.23 s<br>176 tok/s | 8.64 s<br>44 tok/s | 10.74 s<br>36 tok/s |
+| Attribute rename, 986 tokens | 900 tokens | **0.98 s**<br>1,070 tok/s | **0.99 s**<br>1,060 tok/s | 4.73 s<br>196 tok/s | 21.31 s<br>42 tok/s | 14.89 s<br>61 tok/s |
 
-The code task asked the model to rename the Python attribute `last` to `previous`. Both HIJU configurations copied the input verbatim until they reached the 900-token limit. The times of 0.95 and 0.96 seconds measure how quickly HIJU reproduced that code.
+The code task asked the model to rename the Python attribute `last` to `previous`. Both HIJU configurations copied the input verbatim until they reached the 900-token limit. The times of 0.98 and 0.99 seconds measure how quickly HIJU reproduced that code.
 
 **Measurement settings**
 
 - Each prompt ran twice with HIJU and Artlite. All runs used greedy decoding, with reasoning disabled and no repetition penalty. For answers shorter than 200 tokens, we used the measured decode speed to estimate the time for 200 output tokens.
-- [`--draft`](#usage) enables speculative decoding with DFlash2. Average CPU usage was 0.8 cores for HIJU alone, 1.4 with DFlash2 and 0.1 for Artlite.
-- FastFlowLM ran `lfm3:1.7b` or `lfm3-dspark:1.7b` with DSpark. It was measured in a separate session on the same PC, with three runs per prompt. The second table shows the medians. Timings came from the API responses.
+- [`--draft`](#usage) enables speculative decoding with DFlash2. Average CPU usage was 0.5 cores for HIJU alone, 1.4 with DFlash2 and 0.1 for Artlite.
+- FastFlowLM ran `lfm3:1.7b` or `lfm3-dspark:1.7b` with DSpark, with three runs per prompt. The second table shows the medians. Timings came from the API responses.
+- HIJU, Artlite and FastFlowLM were measured in separate sessions on the same PC.
 
 ### Qwen3-1.7B
 
-These benchmarks ran on the same processor, with the NPU in Performance mode. HIJU and FastFlowLM ran alternately. HIJU loaded a Q4_0 GGUF file, and FastFlowLM loaded its own file for `qwen3:1.7b`.
+These benchmarks ran on the same processor, with the NPU in Performance mode. HIJU and FastFlowLM were measured in separate sessions. HIJU loaded a Q4_0 GGUF file, and FastFlowLM loaded its own file for `qwen3:1.7b`.
 
 **Prefill**
 
@@ -52,11 +53,11 @@ Each cell shows the time to process the prompt and the corresponding input token
 
 | Tokens | HIJU<br>NPU | FastFlowLM 1.0.18<br>NPU |
 |---:|---:|---:|
-| 23–33 | **37 ms**<br>758 tok/s | 527 ms<br>55 tok/s |
-| 128 | **71 ms**<br>1,800 tok/s | 551 ms<br>234 tok/s |
-| 512 | **114 ms**<br>4,510 tok/s | 852 ms<br>602 tok/s |
-| 1,024 | **195 ms**<br>5,250 tok/s | 1,184 ms<br>866 tok/s |
-| 3,000 | **609 ms**<br>4,930 tok/s | 2,184 ms<br>1,370 tok/s |
+| 23–33 | **37 ms**<br>760 tok/s | 527 ms<br>55 tok/s |
+| 128 | **69 ms**<br>1,850 tok/s | 551 ms<br>234 tok/s |
+| 512 | **112 ms**<br>4,560 tok/s | 852 ms<br>602 tok/s |
+| 1,024 | **190 ms**<br>5,390 tok/s | 1,184 ms<br>866 tok/s |
+| 3,000 | **581 ms**<br>5,160 tok/s | 2,184 ms<br>1,370 tok/s |
 
 **End-to-end time and decode speed**
 
@@ -64,11 +65,11 @@ The first line in each cell includes both prompt processing and generation. The 
 
 | Prompt | Answer | HIJU | FastFlowLM 1.0.18 |
 |---|---|---:|---:|
-| Question, 23–33 tokens | Explanation, 200 tokens | **2.73 s**<br>74 tok/s | 4.73 s<br>47 tok/s |
-| Document, 128 tokens | Summary, 200 tokens | **2.80 s**<br>73 tok/s | 5.01 s<br>46 tok/s |
-| Document, 512 tokens | Summary, 200 tokens | **2.92 s**<br>71 tok/s | 5.31 s<br>45 tok/s |
-| Document, 1,024 tokens | Summary, 200 tokens | **3.12 s**<br>68 tok/s | 5.92 s<br>42 tok/s |
-| Document, 3,000 tokens | Summary, 200 tokens | **4.15 s**<br>56 tok/s | 7.96 s<br>34 tok/s |
+| Question, 23–33 tokens | Explanation, 200 tokens | **2.69 s**<br>75 tok/s | 4.73 s<br>47 tok/s |
+| Document, 128 tokens | Summary, 200 tokens | **2.73 s**<br>75 tok/s | 5.01 s<br>46 tok/s |
+| Document, 512 tokens | Summary, 200 tokens | **2.85 s**<br>73 tok/s | 5.31 s<br>45 tok/s |
+| Document, 1,024 tokens | Summary, 200 tokens | **3.07 s**<br>69 tok/s | 5.92 s<br>42 tok/s |
+| Document, 3,000 tokens | Summary, 200 tokens | **4.04 s**<br>58 tok/s | 7.96 s<br>34 tok/s |
 
 Each value in both tables is the median of four runs, two with an English and two with a Japanese prompt. We used greedy decoding, disabled reasoning and did not predict tokens. Average CPU usage of HIJU during decode was 0.2 to 0.3 cores.
 
