@@ -40,6 +40,7 @@ The code task asked the model to rename the Python attribute `last` to `previous
 
 - Each prompt ran twice with HIJU and Artlite. All runs used greedy decoding, with reasoning disabled and no repetition penalty. For answers shorter than 200 tokens, we used the measured decode speed to estimate the time for 200 output tokens.
 - [`--draft`](#usage) enables speculative decoding with DFlash2. Average CPU usage was 0.5 cores for HIJU alone, 1.4 with DFlash2 and 0.1 for Artlite.
+- The HIJU + DFlash2 column used DFlash2 for every answer. When `chat.py` expects DFlash2 to be slower, as in the 3,500-token summary, it generates the answer in the same way as HIJU alone.
 - FastFlowLM ran `lfm3:1.7b` or `lfm3-dspark:1.7b` with DSpark, with three runs per prompt. The second table shows the medians. Timings came from the API responses.
 - HIJU, Artlite and FastFlowLM were measured in separate sessions on the same PC.
 
@@ -121,7 +122,7 @@ For Qwen3-1.7B, add `--model qwen3`. Without a question, `chat.py` starts an int
 | Empty line | Exit |
 | `--model` | `lfm3` (default) or `qwen3` |
 | `--no-think` | Disable reasoning |
-| `--draft` | LFM3-1.7B only: speculative decoding with DFlash2. Faster decode, 0.6 GB more memory and about twice the CPU load |
+| `--draft` | LFM3-1.7B only: speculative decoding with DFlash2. Faster decode, 0.6 GB more memory and about twice the CPU load. Not used where it is expected to be slower, such as in a long context |
 | `--context` | Context length in tokens (default 4096). Up to 9,472 with Qwen3-1.7B |
 | `--max-tokens` | Maximum length of an answer, including the reasoning (default: until the context is full) |
 | `--temperature` | Sampling temperature. Default 0.1 for LFM3-1.7B; for Qwen3-1.7B 0.6, or 0.7 with `--no-think`. 0 selects greedy decoding |

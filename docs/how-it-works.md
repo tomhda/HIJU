@@ -82,6 +82,7 @@ With `--draft`, `chat.py` uses speculative decoding with [DFlash2](https://huggi
 - `Engine.guesses()` arranges the 15 most probable predictions as a tree. `Engine.follow()` verifies all branches in one forward pass and accepts the longest one that matches the drawn tokens.
 - Prefill with up to 64 tokens and `Engine.follow()` extract the residuals on the NPU. Prefill with more than 64 tokens takes them from the CPU, which holds the residual stream there.
 - `chat.py` uses the predictions from repeated text instead when they have recently been right more often.
+- When `Engine.step()` is expected to be faster than DFlash2, `chat.py` generates the rest of the answer with `Engine.step()`. A prediction and its verification take longer with more tokens in the context, because the CPU computes the attention. The estimate uses the context length and the number of predictions that were recently right. With the average of 2.6 correct predictions, the threshold is about 3,200 tokens. `chat.py` decides again for the next question.
 
 The accepted tokens do not depend on the predictions: they are the ones that `Engine.follow()` returns without predictions. [`check_draft.py`](../check_draft.py) verifies this.
 

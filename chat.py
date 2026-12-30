@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "engine"))
 import numpy as np
 from tokenizers import Tokenizer
-from lfm3 import Copies, Engine
+from lfm3 import PREDICT, Copies, Engine
 from models import DEFAULT, MODELS
 
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
@@ -35,6 +35,8 @@ def sample(logits, seen, banned, rng, temperature, top_k, penalty, top_p):
 
 
 class Chat:
+    RIGHT = 2.6  # how many guesses of the draft model are right on average
+
     def __init__(self, engine, tok, model, args):
         self.engine, self.tok, self.model, self.args = engine, tok, model, args
         how = model.direct if args.no_think else model.usual
@@ -42,11 +44,15 @@ class Chat:
         self.sampling = dict(temperature=temperature, top_k=how.top_k, penalty=how.penalty, top_p=how.top_p)
         self.rng = np.random.default_rng(args.seed)
         self.copies = Copies(engine.architecture)
-        self.usual = 3.0  # how many guesses of the draft model were right lately
+        self.usual = self.RIGHT  # how many guesses of the draft model were right lately
         self.turns = []  # the tokens of each question with its answer
 
     def encode(self, text):
         return self.tok.encode(text, add_special_tokens=False).ids
+
+    def predict(self, count):
+        """Is the draft model worth its time with `count` tokens in the context?"""
+        return bool(self.engine.draft_model) and self.usual + 1 > PREDICT(count)
 
     def answer(self, y, ids, limit, thinking):
         """The tokens behind `ids`, at most `limit`, without the end token. y: the logits behind `ids`"""
@@ -54,6 +60,7 @@ class Chat:
         special = (*model.stops, model.think, model.end_think)
         banned = lambda: [model.think] if thinking else [model.think, model.end_think]
         new = [sample(y, seen, banned(), self.rng, **how)]
+        draft = not self.engine.stepped
         while True:
             for token in new:
                 if token in model.stops:
@@ -68,14 +75,14 @@ class Chat:
             guesses = self.copies.draft(self.engine.tokens + [token], limit - count - 1)
             ends = [i for i, t in enumerate(guesses) if t in special]  # the banned tokens change here
             guesses = guesses[:ends[0]] if ends else guesses
-            draft = self.engine.draft_model
+            draft = draft and self.predict(len(self.engine.tokens))  # not again in this answer: guesses() does not work behind step()
             if len(guesses) > 1 and (not draft or self.copies.right[self.copies.kind] >= self.usual):
                 new = self.engine.follow(token, guesses, seen, banned(), rng=self.rng, **how)
                 self.copies.check(len(new) - 1)
             elif draft:
                 guesses, parents = self.engine.guesses(token, min(15, limit - count - 1), special)
                 new = self.engine.follow(token, guesses, seen, banned(), rng=self.rng, parents=parents, **how)
-                self.usual += (len(new) - 1 - self.usual) / 8
+                self.usual += (len(new) - 1 - self.usual) / 32
             else:
                 new = [sample(self.engine.step(token), seen, banned(), self.rng, **how)]
 
@@ -98,8 +105,9 @@ class Chat:
         if dropped:
             say(f"[The conversation is too long. Removed the {dropped} oldest questions and answers]", f"[長くなったため、古いやり取りを {dropped} 件外しました]")
 
+        self.usual = (self.usual + self.RIGHT) / 2  # the next answer can be of another kind
         begin = time.perf_counter()
-        y = self.engine.read(ids)
+        y = self.engine.read(ids, self.predict(len(ids)))
         ready, count, part, thinking = time.perf_counter(), 0, [], not args.no_think
         shown = ""
         limit = min(args.max_tokens or args.context, args.context - len(ids))
@@ -157,7 +165,7 @@ def main():
     for path in model.local / "model.gguf", model.local / "tokenizer.json", model.build / "engine.dll", *([draft] if draft else []):
         if not path.is_file():
             raise SystemExit(f"{path.relative_to(ROOT).as_posix()} is missing: python download.py{' --draft' if path == draft else option}")
-    engine = Engine(model.local / "model.gguf", context=args.context, drafts=not draft, draft_model=draft, build=model.build)
+    engine = Engine(model.local / "model.gguf", context=args.context, draft_model=draft, build=model.build)
     chat = Chat(engine, Tokenizer.from_file(str(model.local / "tokenizer.json")), model, args)
     if args.question:
         chat.ask(" ".join(args.question))

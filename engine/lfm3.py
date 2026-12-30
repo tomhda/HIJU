@@ -20,6 +20,7 @@ def token_ids(tokens, vocabulary):
 SECOND = {"lfm3": lambda n: 0.02, "qwen3": lambda n: 0.06}  # a second token in step()
 FOLLOW = {"lfm3": lambda n, count: 1.75 + 0.012 * count + n * (2e-4 + 7e-6 * count),  # follow() with `count` guesses
           "qwen3": lambda n, count: 1.65 + 0.01 * count + n * (2e-4 + 3e-5 * count)}
+PREDICT = lambda n: 2.1 + 4.7e-4 * n  # guesses() and follow() with them, compared with step() and its guesses
 
 
 class Drafts:
@@ -158,6 +159,7 @@ class Engine:
         self.dll.lfm3_reset(self.handle)
         self.tokens, self.saved, self.reused = [], 0, 0  # what the context holds, the position of `states`, see read()
         self.rough = 0  # the tokens before this position were read by the program for prompts of more than 64 tokens
+        self.stepped = self.saved_stepped = False  # is there a token from step() in the context, and before `saved`? See guesses()
         self.draft, self.learned = None, 0  # the guess that the NPU has computed, how many of `tokens` the guesses know
         if self.drafts:
             self.drafts.last = None
@@ -190,16 +192,19 @@ class Engine:
             self.failure = self.dll.lfm3_error().decode(errors="replace")
         self._check(True)
 
-    def read(self, tokens):
+    def read(self, tokens, predict=True):
         """Make `tokens` the whole context and return the logits of the last one.
 
         A beginning that the context already holds is not read again. If the context continues differently,
-        it goes back: a model without convolutions to any position, others to the end of the previous read() or to the start."""
+        it goes back: a model without convolutions to any position, others to the end of the previous read() or to the start.
+        predict: with a draft model, also read the tokens from step() behind the previous read() again, so that guesses() works"""
         tokens = token_ids(tokens, self.vocabulary).tolist()
         self._drop()
         same = 0
         while same < min(len(self.tokens), len(tokens) - 1) and self.tokens[same] == tokens[same]:
             same += 1
+        if predict and self.draft_model and self.stepped and not self.saved_stepped:
+            same = min(same, self.saved)
         if same < len(self.tokens):
             back = self.saved if len(self.states) else same
             if not len(self.states) and same < self.rough:  # as in prompt(), the last 32 tokens need the program for up to 64 tokens
@@ -208,6 +213,7 @@ class Engine:
                 self._run(lambda: self.dll.lfm3_restore(self.handle, back, self.states.ctypes.data), self.tokens)
                 del self.tokens[back:]
                 self.learned, self.rough = min(self.learned, back), min(self.rough, back)
+                self.stepped = self.saved_stepped
                 if self.drafts:
                     self.drafts.last = None
             else:
@@ -215,7 +221,7 @@ class Engine:
         self.reused = len(self.tokens)
         logits = self.prompt(tokens[self.reused:])
         self.dll.lfm3_save(self.handle, self.states.ctypes.data)
-        self.saved = len(self.tokens)
+        self.saved, self.saved_stepped = len(self.tokens), self.stepped
         return logits
 
     def prompt(self, tokens):
@@ -256,6 +262,7 @@ class Engine:
             return self.logits if want_logits else None
         self._drop()
         self.steps += 1
+        self.stepped = True
         self.tokens.append(token)
         draft = None
         if self.drafts and want_logits and len(self.tokens) < self.context:

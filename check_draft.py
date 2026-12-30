@@ -31,6 +31,7 @@ class Fixed:  # the same random number for the same position
 def answer(ids, limit, temperature, draft):
     talk = chat.Chat(engine, tok, model, argparse.Namespace(temperature=temperature, no_think=False, seed=0))
     talk.rng = Fixed()
+    talk.predict = lambda count: True  # also when single tokens would be faster
     engine.guesses = guesses if draft else lambda *_: ([], [])
     if not draft:
         talk.copies.draft = lambda *_: []
