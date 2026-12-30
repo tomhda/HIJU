@@ -1,0 +1,36 @@
+# Qwen3-1.7B. The names of the numbers are those of config.json on Hugging Face where it has them.
+name = "Qwen3-1.7B"
+
+[model]
+architecture = "qwen3"                     # general.architecture in the GGUF file
+layers = "ffff ffff ffff ffff ffff ffff ffff"  # f: attention to all tokens
+hidden_size = 2048
+intermediate_size = 6144
+num_attention_heads = 16
+num_key_value_heads = 8
+head_dim = 128
+vocab_size = 151936
+norm_eps = 1e-6
+rope_theta = 1e6
+first_token_apart = true                   # most of the attention goes to the first token: the host computes its part, see npu/prefill.cc
+q4_1_layers = 3                            # the first layers, whose ffn_down has Q4_1 weights in the GGUF file
+control_tokens = [151643, 26]              # <|endoftext|> to </think>: the first one and their number. Their logits are always exact
+
+[files]                                    # URL and SHA-256
+weights = ["https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_0.gguf",
+           "c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5"]
+tokenizer = ["https://huggingface.co/Qwen/Qwen3-1.7B/resolve/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/tokenizer.json",
+             "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"]
+# The archive with the kernels and engine.dll in the release
+prebuilt = ["HIJU-Qwen3-1.7B-win-x64.zip", "73ae60d9ab02eee66f617345736d13fd86dc05a66b850a0cf8d6c9122e02d360"]
+
+[chat]
+stops = [151645, 151643]                   # the tokens that end an answer
+think = 151667
+end_think = 151668
+start = ""                                 # of the conversation
+thinking = "<think>\n"                     # start of an answer with reasoning
+answering = "<think>\n\n</think>\n\n"      # start of an answer without reasoning
+past = ""                                  # start of the earlier answers. They stay in the context without their reasoning
+usual = { temperature = 0.6, top_k = 20, top_p = 0.95 }
+direct = { temperature = 0.7, top_k = 20, top_p = 0.8 }  # without reasoning

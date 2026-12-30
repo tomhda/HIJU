@@ -1,7 +1,7 @@
 """Build the NPU kernels, their instruction streams and engine.dll into build/.
 
-Usage: python build.py [qwen3] [npu] [engine] [archive]
-qwen3: for Qwen3-1.7B, into build/qwen3/. Otherwise for LFM3-1.7B
+Usage: python build.py [MODEL] [npu] [engine] [archive]
+MODEL: the name of a file in configs/, for example qwen3 for Qwen3-1.7B, into build/qwen3/. Otherwise for LFM3-1.7B, into build/
 archive: the zip file with the built files for a release"""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -14,63 +14,20 @@ import sys
 import zipfile
 
 from download import LOCAL, RELEASE, fetch
-from models import MODELS
+from models import MODELS, choose
 
 ROOT = Path(__file__).resolve().parent
-MODEL = "qwen3" if "qwen3" in sys.argv[1:] else "lfm3"
+sys.path.insert(0, str(ROOT / "npu"))
+from shape import read
+
+MODEL = choose(sys.argv[1:], "npu", "engine", "archive")
+SHAPE = read(MODEL)
 OUT = MODELS[MODEL].build
 WORK, XRT = OUT / "npu", LOCAL / "xrt_sdk/xrt"
 XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_sdk.zip",
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
 # source, object file, definitions
 KERNELS = [("decode", "decode"), ("prefill", "prefill"), *(("prompt", f"prompt{k}", f"-DSECOND={k}", f"-DRUN=run{k}") for k in range(2))]
-# graph, instruction stream, xclbin, arguments of the graph; engine.cpp checks the same numbers.
-# decode: the model, chunks behind the last keys, result rounds of a token, chunks between the cores. prompt: pieces per pair, result groups per core.
-# prefill: the step, chunks of 128 tokens, then the passes of a product, or the channels / 512, or for the keys
-# the heads, the words from one head and from 32 positions to the next ones, and marks for the lengths.
-STREAMS = {"lfm3": [
-    ("decode_graph", "decode", "decode", "lfm3", 945, 1155, 6212),
-    ("decode_graph", "decode_no_head", None, "lfm3", 445, 905, 6212),
-    ("prompt_graph", "prompt_first", "prompt", 1052, 19),
-    ("prompt_graph", "prompt_middle", None, 952, 15),
-    ("prompt_graph", "prompt_last", None, 502, 8),
-    ("prompt_graph", "follow_last", None, 896, 8),
-    ("prompt_graph", "follow_head", None, 680, 88),
-    ("prompt_graph", "tap_middle", None, 985, 19),
-    ("prompt_graph", "tap_last", None, 535, 12),
-    ("prompt_graph", "tap_follow_last", None, 929, 12),
-    ("prompt_graph", "draft_first", None, 73, 11),
-    ("prompt_graph", "draft_middle", None, 404, 11),
-    ("prompt_graph", "draft_last", None, 339, 4),
-    ("prompt_graph", "draft_context", None, 120, 18),
-    ("prompt_graph", "draft_join", None, 97, 15),
-    ("prefill_graph", "prefill_convolution", "prefill", "product", 1, 6),
-    ("prefill_graph", "prefill_queries", None, "product", 1, 4),
-    ("prefill_graph", "prefill_output", None, "product", 1, 2),
-    ("prefill_graph", "prefill_attention", None, "attention", 1, 4, 56320, 225280, 101),
-    ("prefill_graph", "prefill_feed_forward", None, "feed_forward", 1, 15),
-    ("prefill_graph", "prefill_convolution2", None, "product", 2, 6),
-    ("prefill_graph", "prefill_queries2", None, "product", 2, 4),
-    ("prefill_graph", "prefill_output2", None, "product", 2, 2),
-    ("prefill_graph", "prefill_attention2", None, "attention", 2, 4, 56320, 225280, 101, 107),
-    ("prefill_graph", "prefill_feed_forward2", None, "feed_forward", 2, 15),
-], "qwen3": [
-    ("decode_graph", "decode", "decode", "qwen3", 758, 1306, 6072),
-    ("decode_graph", "decode_no_head", None, "qwen3", 162, 1008, 6072),
-    ("prompt_graph", "prompt_first", "prompt", 72, 12),
-    ("prompt_graph", "prompt_middle", None, 394, 12),
-    ("prompt_graph", "prompt_middle_shifted", None, 402, 12),
-    ("prompt_graph", "follow_last", None, 330, 4),
-    ("prompt_graph", "follow_head", None, 840, 108),
-    ("prefill_graph", "prefill_queries", "prefill", "product", 1, 4),
-    ("prefill_graph", "prefill_attention", None, "attention", 1, 8, 452736, 3456, 101),
-    ("prefill_graph", "prefill_feed_forward", None, "feed_forward", 1, 12),
-    ("prefill_graph", "prefill_queries2", None, "product", 2, 4),
-    ("prefill_graph", "prefill_attention2", None, "attention", 2, 8, 452736, 3456, 101, 107),
-    ("prefill_graph", "prefill_feed_forward2", None, "feed_forward", 2, 12),
-]}[MODEL]
-
-
 def run(*command, **options):
     done = subprocess.run([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **options)
     if done.returncode:
@@ -95,14 +52,13 @@ def npu():
         raise SystemExit(f"The linker of the NPU kernels needs a folder without spaces and with ASCII characters only: {ROOT}")
     mlir_aie = Path(find_spec("mlir_aie").submodule_search_locations[0])
     peano = mlir_aie.parent / "llvm-aie"
-    WORK.mkdir(parents=True, exist_ok=True)
     run(sys.executable, ROOT / "npu/product.py", WORK / "product.s")
     run(sys.executable, ROOT / "npu/prefill_product.py", WORK / "prefill.s")
 
     def kernel(name, out, *defines):
-        # The macro skips the part of the AIE API that needs the headers of Vitis. Tail merging: decode of LFM3-1.7B needs it to fit into the 16 KB of a core.
-        run(peano / "bin/clang++.exe", "-O2", *(["-mllvm", "-aie-enable-tail-merge=true"] if MODEL == "lfm3" else []), "-std=c++20", "--target=aie2p-none-unknown-elf", "-DNDEBUG", "-D__AIE_API_AIE_ADF_HPP__", "-w",
-            f"-I{mlir_aie / 'include'}", f"-I{WORK}", "-c", f"-DMODEL_{MODEL.upper()}", *defines, ROOT / f"npu/{name}.cc", "-o", WORK / f"{out}.o")
+        # The macro skips the part of the AIE API that needs the headers of Vitis. Tail merging: see small_code in shape.py.
+        run(peano / "bin/clang++.exe", "-O2", *(["-mllvm", "-aie-enable-tail-merge=true"] if SHAPE.small_code else []), "-std=c++20", "--target=aie2p-none-unknown-elf",
+            "-DNDEBUG", "-D__AIE_API_AIE_ADF_HPP__", "-w", f"-I{mlir_aie / 'include'}", f"-I{WORK}", "-c", *defines, ROOT / f"npu/{name}.cc", "-o", WORK / f"{out}.o")
 
     def stream(graph, name, xclbin, *shape):
         (WORK / f"{name}.mlir").write_text(run(sys.executable, ROOT / f"npu/{graph}.py", *shape), encoding="utf-8")
@@ -113,7 +69,7 @@ def npu():
 
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda k: kernel(*k), KERNELS))
-        list(pool.map(lambda s: stream(*s), STREAMS))
+        list(pool.map(lambda s: stream(*s), SHAPE.streams(MODEL)))
 
 
 def msvc():
@@ -133,7 +89,7 @@ def engine():
     env = msvc()
     cl = shutil.which("cl.exe", path=next(v for k, v in env.items() if k.upper() == "PATH"))
     run(cl, "/nologo", "/LD", "/EHsc", "/std:c++20", "/O2", "/MD", "/openmp", "/arch:AVX512", "/fp:contract", "/utf-8", "/DNDEBUG",
-        f"/DMODEL_{MODEL.upper()}", "/D__WINDOWS__", "/DWIN32_LEAN_AND_MEAN", "/Zc:__cplusplus", f"/I{XRT / 'include'}", ROOT / "engine/engine.cpp",
+        "/D__WINDOWS__", "/DWIN32_LEAN_AND_MEAN", "/Zc:__cplusplus", f"/I{WORK}", f"/I{XRT / 'include'}", ROOT / "engine/engine.cpp",
         XRT / "lib/xrt_coreutil.lib", f"/Fo{OUT}\\", f"/Fe{OUT / 'engine.dll'}", env=env)
 
 
@@ -152,7 +108,8 @@ def archive():
 
 if __name__ == "__main__":
     parts = [a for a in sys.argv[1:] if a != MODEL] or ["npu", "engine"]
-    OUT.mkdir(parents=True, exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+    (WORK / "config.h").write_text(SHAPE.header(MODEL), encoding="utf-8")  # for the kernels and the engine
     xrt()
     for part in parts:
         {"npu": npu, "engine": engine, "archive": archive}[part]()

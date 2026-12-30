@@ -7,7 +7,7 @@ sys.path.insert(0, str(ROOT / "engine"))
 import numpy as np
 from tokenizers import Tokenizer
 from lfm3 import Copies, Engine
-from models import MODELS
+from models import DEFAULT, MODELS
 
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
 if GRAY:
@@ -138,20 +138,22 @@ class Chat:
 
 
 def main():
+    usual = ", ".join(f"{m.usual.temperature:g} for {m.name}" + (f" or {m.direct.temperature:g} with --no-think" if m.direct != m.usual else "") for m in MODELS.values())
     p = argparse.ArgumentParser()
     p.add_argument("question", nargs="*")
-    p.add_argument("--model", choices=MODELS, default="lfm3")
+    p.add_argument("--model", choices=MODELS, default=DEFAULT)
     p.add_argument("--no-think", action="store_true")
     p.add_argument("--max-tokens", type=int, help="default: until the context is full")
     p.add_argument("--context", type=int, default=4096)
-    p.add_argument("--temperature", type=float, help="default: 0.1 for LFM3-1.7B, 0.6 for Qwen3-1.7B or 0.7 with --no-think. 0: always the most likely token")
+    p.add_argument("--temperature", type=float, help=f"default: {usual}. 0: always the most likely token")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--draft", action="store_true", help="LFM3-1.7B only: guess with the draft model DFlash2. Faster, needs more memory")
     args = p.parse_args()
-    if args.draft and args.model != "lfm3":
+    model = MODELS[args.model]
+    if args.draft and not model.draft:
         p.error("--draft is for LFM3-1.7B only")
-    model, draft = MODELS[args.model], ROOT / "local/draft.gguf" if args.draft else None
-    option = "" if args.model == "lfm3" else f" {args.model}"
+    draft = model.local / "draft.gguf" if args.draft else None
+    option = "" if args.model == DEFAULT else f" {args.model}"
     for path in model.local / "model.gguf", model.local / "tokenizer.json", model.build / "engine.dll", *([draft] if draft else []):
         if not path.is_file():
             raise SystemExit(f"{path.relative_to(ROOT).as_posix()} is missing: python download.py{' --draft' if path == draft else option}")

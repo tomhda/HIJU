@@ -133,7 +133,7 @@ void build_draft(int index, PromptRun& run) {
     }
     if (pair == 0) end = s.at;
   }
-  require(end == shapes[run.shape].chunks, std::string("the steps do not match build.py: ") + shapes[run.shape].name);
+  require(end == shapes[run.shape].chunks, std::string("the steps do not match npu/shape.py: ") + shapes[run.shape].name);
   run.weights.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   run.run = prompt_npu_.prepare(run.shape, run.weights);
 }

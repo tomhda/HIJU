@@ -57,7 +57,8 @@ constexpr int kWideX = 1024, kWideBytes = 1024 + 15360;                      // 
 // Q4_1: the weights of 32 columns in a row are Q4_0 weights plus one offset. So the sums of 32 inputs are the inputs for the offsets. They follow
 // x as 512 more columns: column 32 * core + round has the sum of the inputs that the core has computed in this round. An offset has 8 bits:
 // weight + weight / 16. So the column kBlocks behind has the same sum / 16.
-constexpr bool kShifts = kFfn + 512 <= 7680 && 2 * kBlocks <= 32;
+constexpr bool kShifts = kShifted > 0;
+static_assert(!kShifts || (kFfn + 512 <= 7680 && 2 * kBlocks <= 32));
 
 // One block travels to every core and to the host. 16 of them form one round, in core order.
 struct Block {

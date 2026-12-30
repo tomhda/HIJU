@@ -16,7 +16,7 @@ def token_ids(tokens, vocabulary):
     return np.ascontiguousarray(ids, np.int32)
 
 
-# What guesses cost, as a number of single tokens. n: the tokens in the context
+# What guesses cost, as a number of single tokens, by the architecture of the model. n: the tokens in the context
 SECOND = {"lfm3": lambda n: 0.02, "qwen3": lambda n: 0.06}  # a second token in step()
 FOLLOW = {"lfm3": lambda n, count: 1.75 + 0.012 * count + n * (2e-4 + 7e-6 * count),  # follow() with `count` guesses
           "qwen3": lambda n, count: 1.65 + 0.01 * count + n * (2e-4 + 3e-5 * count)}

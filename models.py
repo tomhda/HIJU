@@ -1,6 +1,7 @@
-"""The models: their files, tokens and chat templates."""
+"""The models: their files, tokens and chat templates, from configs/."""
 from dataclasses import dataclass
 from pathlib import Path
+import tomllib
 
 ROOT = Path(__file__).resolve().parent
 
@@ -15,6 +16,7 @@ class Sampling:
 
 @dataclass(frozen=True)
 class Model:
+    name: str
     folder: str  # in local/ and build/
     weights: tuple  # URL and SHA-256
     tokenizer: tuple
@@ -28,6 +30,7 @@ class Model:
     past: str  # start of the earlier answers. They stay in the context without their reasoning
     usual: Sampling
     direct: Sampling  # without reasoning
+    draft: tuple = None  # URL and SHA-256 of the draft model
 
     @property
     def local(self):
@@ -38,28 +41,21 @@ class Model:
         return ROOT / "build" / self.folder
 
 
-LFM3 = Sampling(temperature=0.1, top_k=50, penalty=1.1)
-MODELS = {
-    "lfm3": Model(
-        folder="",
-        weights=("https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf",
-                 "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"),
-        tokenizer=("https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/tokenizer.json",
-                   "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
-        prebuilt=("HIJU-LFM3-1.7B-win-x64.zip", "10703c7666e6cc8834620e516e3f34d96d65f655edd76422f2a4a141acb40b5e"),
-        stops=(124900,), think=124901, end_think=124902,
-        start="<|startoftext|>", thinking="<think>", answering="<think></think>", past="<think></think>", usual=LFM3, direct=LFM3),
-    "qwen3": Model(
-        folder="qwen3",
-        weights=("https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_0.gguf",
-                 "c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5"),
-        tokenizer=("https://huggingface.co/Qwen/Qwen3-1.7B/resolve/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/tokenizer.json",
-                   "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"),
-        prebuilt=("HIJU-Qwen3-1.7B-win-x64.zip", "73ae60d9ab02eee66f617345736d13fd86dc05a66b850a0cf8d6c9122e02d360"),
-        stops=(151645, 151643), think=151667, end_think=151668,
-        start="", thinking="<think>\n", answering="<think>\n\n</think>\n\n", past="",
-        usual=Sampling(temperature=0.6, top_k=20, top_p=0.95), direct=Sampling(temperature=0.7, top_k=20, top_p=0.8)),
-}
-# The draft model of LFM3-1.7B
-DRAFT = ("https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1c516a1e0ff077e0195bf860d2277/LFM3-1.7B-DFlash2-Q4_0.gguf",
-         "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707")
+def load(path):
+    with path.open("rb") as f:
+        config = tomllib.load(f)
+    chat, files = config["chat"], {k: tuple(v) for k, v in config["files"].items()}
+    chat |= {"stops": tuple(chat["stops"]), "usual": Sampling(**chat["usual"]), "direct": Sampling(**chat["direct"])}
+    return Model(name=config["name"], folder="" if path.stem == DEFAULT else path.stem, **files, **chat)
+
+
+DEFAULT = "lfm3"
+MODELS = {p.stem: load(p) for p in sorted((ROOT / "configs").glob("*.toml"))}
+
+
+def choose(arguments, *options):
+    """The model that a command line names, or LFM3-1.7B. options: what else it can have"""
+    names = [a for a in arguments if a not in options] or [DEFAULT]
+    if len(names) > 1 or names[0] not in MODELS:
+        raise SystemExit(f"unexpected arguments: {' '.join(names)}. The models are {', '.join(MODELS)}")
+    return names[0]

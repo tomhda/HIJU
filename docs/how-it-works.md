@@ -29,7 +29,9 @@ In decode, one NPU run is a complete forward pass for two consecutive tokens. In
 | [`npu/prefill.cc`](../npu/prefill.cc) | AIE2P kernels for prefill with more than 64 tokens |
 | [`npu/product.py`](../npu/product.py), [`npu/prefill_product.py`](../npu/prefill_product.py), [`npu/prefill_chain.py`](../npu/prefill_chain.py) | Generate the assembly of the prefill matrix products from modulo schedules |
 | [`npu/simd.h`](../npu/simd.h), [`npu/pair.h`](../npu/pair.h), [`npu/weights.h`](../npu/weights.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
-| [`npu/model.h`](../npu/model.h) | Dimensions of the models |
+| [`configs/`](../configs) | Layer sequence, dimensions, files, special tokens and chat template of each model |
+| [`npu/shape.py`](../npu/shape.py) | Derives the constants of the kernels and the engine and the sizes of the instruction streams from a configuration |
+| [`npu/model.h`](../npu/model.h) | Dimensions in the units of the kernels |
 | [`npu/decode_graph.py`](../npu/decode_graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
 | [`engine/engine.cpp`](../engine/engine.cpp) | GGUF loader, weight layout, XRT runs, attention |
 | [`engine/prefill.h`](../engine/prefill.h) | Host side of the prefill with more than 64 tokens |
@@ -125,9 +127,26 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 - Weights are stored in blocks of 32 rows × 256 columns (4,608 bytes) with 4-bit values and bfloat16 scales. The load instructions of the core expand the values to 8 bits. This layout takes 816 MB in addition to the decode weights.
 - Two batches of 32 tokens are processed concurrently, one NPU run apart. While the NPU computes one batch, the CPU computes the attention of the other. The results are bit-identical to processing one batch at a time.
 
+## Model configurations
+
+`configs/<model>.toml` describes a model. [`npu/shape.py`](../npu/shape.py) derives the constants of the kernels and the engine and the sizes of the instruction streams from it, and `build.py` compiles the kernels and `engine.dll` for this model. The dimensions are compile-time constants, because the kernels fill the 16 KB of program memory of a core almost completely. When `engine.dll` loads a model, it compares its own sizes with those of the instruction streams.
+
+`shape.py` accepts these dimensions:
+
+| | `lfm3` | `qwen3` |
+|---|---|---|
+| Layers | Up to 24: one or more short convolutions, then attention layers followed by one short convolution each. The attention alternates between the whole context and the sliding window. The first and the last attention cover the whole context | 3 to 64, all with attention over the whole context |
+| `hidden_size` | 2,048 | 1,024 or 2,048 |
+| `intermediate_size` | Multiple of 512, up to 7,680 | Multiple of 512, up to 7,680, or up to 7,168 with Q4_1 weights |
+| Query heads / key and value heads | 16 / 4 with 128 dimensions | 16 / 8 with 128 dimensions |
+| `vocab_size` | Multiple of 128, up to 161,280 | Multiple of 128, up to 184,320 |
+| Sliding window, convolution length | 256, 7 | – |
+
+The draft model requires the dimensions of LFM3-1.7B.
+
 ## Qwen3-1.7B
 
-`build.py` compiles the kernels and `engine.dll` for one of the two models. Qwen3-1.7B has 28 layers, all with attention over the whole context. The two prefill programs, the predictions from the context and the output layer are those described above. A forward pass takes 28 runs in prefill with up to 64 tokens.
+Qwen3-1.7B has 28 layers, all with attention over the whole context. The two prefill programs, the predictions from the context and the output layer are those described above. A forward pass takes 28 runs in prefill with up to 64 tokens.
 
 ### Attention in decode
 

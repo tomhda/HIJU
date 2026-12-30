@@ -1,6 +1,7 @@
 """Steps with two tokens against single steps. Earlier calls must not change later results.
 
-Usage: python check_two.py [qwen3]
+Usage: python check_two.py [MODEL]
+MODEL: the name of a file in configs/. Otherwise LFM3-1.7B
 A wrong second token must not change any bit of the logits. Behind a right one they can differ a little: the second token sees float32 keys and values
 of the first one, a later token sees them in bfp16."""
 import sys
@@ -10,11 +11,11 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "engine"))
 import numpy as np
 from lfm3 import Drafts, Engine
-from models import MODELS
+from models import MODELS, choose
 
 START, COUNT, LIMIT = (0, 240, 700), 40, 0.1  # 240: the sliding window of LFM3-1.7B fills up at 256. LIMIT: of the relative L2 error
 rng = np.random.default_rng(1)
-model = MODELS["qwen3" if "qwen3" in sys.argv[1:] else "lfm3"]
+model = MODELS[choose(sys.argv[1:])]
 engine = Engine(model.local / "model.gguf", context=1024, drafts=False, build=model.build)
 
 

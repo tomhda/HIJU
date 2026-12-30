@@ -150,7 +150,7 @@ engine.close()
 
 `read()` takes the whole context and processes only the tokens that follow the part already held by the engine. `step()` appends one token.
 
-For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="build/qwen3")`. [`models.py`](models.py) contains the special tokens and the chat template of each model.
+For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="build/qwen3")`. [`configs/`](configs) contains the dimensions, the special tokens and the chat template of each model.
 
 ### Accuracy check
 
@@ -170,7 +170,7 @@ The build needs [Build Tools for Visual Studio](https://visualstudio.microsoft.c
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and replaces the files in `build/` in about 50 seconds. `build.py qwen3` writes the files for Qwen3-1.7B to `build/qwen3/`.
+`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and replaces the files in `build/` in about 50 seconds. `build.py qwen3` writes the files for Qwen3-1.7B to `build/qwen3/`. The argument is the name of a file in [`configs/`](configs): see [Model configurations](docs/how-it-works.md#model-configurations).
 
 ## License
 

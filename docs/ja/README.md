@@ -150,7 +150,7 @@ engine.close()
 
 `read()` はコンテキスト全体を受け取り、エンジンが保持している部分に続くトークンだけを処理する。`step()` は 1 トークンを追加する。
 
-Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とする。モデルごとの特別なトークンとチャットテンプレートは [`models.py`](../../models.py) にある。
+Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とする。モデルごとの寸法、特別なトークン、チャットテンプレートは [`configs/`](../../configs) にある。
 
 ### 精度の検証
 
@@ -170,7 +170,7 @@ Qwen3-1.7B は `check_model.py qwen3` で検証する。
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に作る。
+`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に作る。引数は [`configs/`](../../configs) のファイル名で、設定の内容は[モデルの構成](how-it-works.md#モデルの構成)に示す。
 
 ## ライセンス
 

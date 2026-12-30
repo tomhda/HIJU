@@ -29,7 +29,9 @@ decode では、連続する 2 トークンの順伝播を 1 回の NPU の実�
 | [`npu/prefill.cc`](../../npu/prefill.cc) | 64 トークンを超える prefill 用の AIE2P カーネル |
 | [`npu/product.py`](../../npu/product.py)、[`npu/prefill_product.py`](../../npu/prefill_product.py)、[`npu/prefill_chain.py`](../../npu/prefill_chain.py) | prefill の行列積のアセンブリを、モジュロスケジュールから生成する |
 | [`npu/simd.h`](../../npu/simd.h)、[`npu/pair.h`](../../npu/pair.h)、[`npu/weights.h`](../../npu/weights.h)、[`npu/layout.h`](../../npu/layout.h) | カーネル間で共通の演算と、NPU とホストで共通のデータ配置 |
-| [`npu/model.h`](../../npu/model.h) | モデルの寸法 |
+| [`configs/`](../../configs) | モデルごとの層の並び、寸法、ファイル、特別なトークン、チャットテンプレート |
+| [`npu/shape.py`](../../npu/shape.py) | 設定から、カーネルとエンジンの定数と、命令列の大きさを計算する |
+| [`npu/model.h`](../../npu/model.h) | カーネルの処理単位で表した寸法 |
 | [`npu/decode_graph.py`](../../npu/decode_graph.py)、[`npu/prompt_graph.py`](../../npu/prompt_graph.py)、[`npu/prefill_graph.py`](../../npu/prefill_graph.py) | コアの配置、データ転送、命令列（mlir-aie） |
 | [`engine/engine.cpp`](../../engine/engine.cpp) | GGUF の読み込み、重みの配置、XRT の実行、Attention |
 | [`engine/prefill.h`](../../engine/prefill.h) | 64 トークンを超える prefill のホスト側の処理 |
@@ -125,9 +127,26 @@ HIJU はプロンプトを読み込み、最初の出力トークンを選ぶた
 - 重みは 32 行 × 256 列（4,608 バイト）のブロックで、4 ビットの値と bfloat16 のスケールからなる。コアのロード命令が値を 8 ビットに展開する。この配置の重みは、decode 用の重みとは別に 816 MB を使う。
 - 32 トークンのバッチを 2 つ、NPU の実行 1 回分ずらして並行に処理する。NPU が一方のバッチを計算する間に、CPU がもう一方の Attention を計算する。結果は、バッチを 1 つずつ処理した場合とビット単位で一致する。
 
+## モデルの構成
+
+モデルは `configs/<モデル>.toml` に記述する。[`npu/shape.py`](../../npu/shape.py) が、カーネルとエンジンの定数と、命令列の大きさをこの設定から計算し、`build.py` がそのモデル用にカーネルと `engine.dll` をコンパイルする。カーネルはコアのプログラムメモリ 16 KB をほぼ使い切るため、寸法はコンパイル時の定数とする。`engine.dll` は、モデルを読み込むときに、自身の持つ大きさと命令列の大きさを照合する。
+
+`shape.py` が受け付ける寸法:
+
+| | `lfm3` | `qwen3` |
+|---|---|---|
+| 層 | 24 層以下。1 つ以上の短い畳み込みの後に、Attention と短い畳み込み 1 つの組が続く。Attention は、コンテキスト全体とスライディングウィンドウを交互に使う。最初と最後の Attention はコンテキスト全体を対象とする | 3〜64 層。すべてがコンテキスト全体への Attention を持つ |
+| `hidden_size` | 2,048 | 1,024 または 2,048 |
+| `intermediate_size` | 512 の倍数、7,680 以下 | 512 の倍数、7,680 以下（Q4_1 の重みがある場合は 7,168 以下） |
+| query のヘッド数 / key と value のヘッド数 | 16 / 4、各 128 次元 | 16 / 8、各 128 次元 |
+| `vocab_size` | 128 の倍数、161,280 以下 | 128 の倍数、184,320 以下 |
+| スライディングウィンドウ、畳み込みの長さ | 256、7 | – |
+
+ドラフトモデルには、LFM3-1.7B と同じ寸法が必要。
+
 ## Qwen3-1.7B
 
-`build.py` は、2 つのモデルのどちらか一方に合わせてカーネルと `engine.dll` をコンパイルする。Qwen3-1.7B は 28 層で、すべての層がコンテキスト全体への Attention を持つ。2 つの prefill のプログラム、コンテキストからの予測、出力層は、上で説明したものと同じ。64 トークン以下の prefill では、順伝播 1 回あたり NPU を 28 回実行する。
+Qwen3-1.7B は 28 層で、すべての層がコンテキスト全体への Attention を持つ。2 つの prefill のプログラム、コンテキストからの予測、出力層は、上で説明したものと同じ。64 トークン以下の prefill では、順伝播 1 回あたり NPU を 28 回実行する。
 
 ### Decode の Attention
 

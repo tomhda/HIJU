@@ -3,10 +3,13 @@
 A column has one stream of weights, which goes to both pairs. With two chunks, each pair computes one of them with the same weights. With one
 chunk, each pair takes its own half of the stream. x is broadcast from the memory tiles, which keep it for all passes of a step: for the pairs
 of a chunk, sets 0 to 2 (of 16 tokens) of the first cores, those of the second cores, and set 3 of both. The instruction streams share one xclbin:
-    product CHUNKS PASSES      the products with 2,048 columns and PASSES * 1,024 rows
-    attention CHUNKS HEADS HEAD BLOCK KEYS...  the attention and the output projection. HEADS: of the keys. KEYS: groups of 32 keys for each chunk.
-                               HEAD, BLOCK: words from a head and from 32 keys to the next ones. The second and third piece of a block are read
-    feed_forward CHUNKS BLOCKS the feed-forward block with BLOCKS * 512 channels
+    product CHUNKS PASSES WIDTH
+        the products with PASSES * 1,024 rows and WIDTH * 512 columns
+    attention CHUNKS PASSES HEADS HEAD BLOCK KEYS...
+        the attention and the output projection with PASSES * 1,024 rows. HEADS: of the keys. KEYS: groups of 32 keys for each chunk.
+        HEAD, BLOCK: words from a head and from 32 keys to the next ones. The second and third piece of a block are read
+    feed_forward CHUNKS BLOCKS WIDTH PASSES
+        the feed-forward block with BLOCKS * 512 channels, for a residual of WIDTH * 512 = PASSES * 1,024 numbers
 Arguments of a run: A weights [16][pass][512 columns][4 pieces], B plans and x, C keys and values as in decode_graph.py, D results.
 The host writes the lengths and the distance of the heads in C into the instruction stream (prefill.h): KEYS and HEAD only mark the places."""
 import sys
@@ -207,25 +210,25 @@ with mlir_mod_ctx() as ctx:
                 return received, wide
 
             if kind == "product":                                  # B: [chunk][16][plan, x]. D: [chunk][16] results
-                passes, = shape
-                keep(passes * chunks, 4)
-                received, _ = product(passes, 4, 0, (D, 0, PAIRS * passes * 8 * RESULT), (B, 0, 5 * PIECE),
-                                      [(B, c * PAIRS * 5 * PIECE + PIECE, 5 * PIECE) for c in range(2)])
+                passes, width = shape
+                size = (width + 1) * PIECE
+                keep(passes * chunks, width)
+                received, _ = product(passes, width, 0, (D, 0, PAIRS * passes * 8 * RESULT), (B, 0, size), [(B, c * PAIRS * size + PIECE, size) for c in range(2)])
                 wait(received)
             elif kind == "feed_forward":                           # B: [chunk][16][plan, x]. D: [chunk]{[16][plan, x], [16] results}
-                many, = shape
-                size = PAIRS * ((many + 1) * PIECE + 16 * RESULT)
-                keep(many * chunks, 4)
-                gates, _ = product(many, 4, 0, (D, PIECE, size), (B, 0, 5 * PIECE), [(B, c * PAIRS * 5 * PIECE + PIECE, 5 * PIECE) for c in range(2)], True)
-                keep(2 * chunks, many)
-                rows, wide = product(2, many, PAIRS * many * 4 * 4 * PIECE, (D, PAIRS * (many + 1) * PIECE, size), (D, 0, (many + 1) * PIECE),
+                many, width, passes = shape
+                size, narrow = PAIRS * ((many + 1) * PIECE + passes * 8 * RESULT), (width + 1) * PIECE
+                keep(many * chunks, width)
+                gates, _ = product(many, width, 0, (D, PIECE, size), (B, 0, narrow), [(B, c * PAIRS * narrow + PIECE, narrow) for c in range(2)], True)
+                keep(passes * chunks, many)
+                rows, wide = product(passes, many, PAIRS * many * width * 4 * PIECE, (D, PAIRS * (many + 1) * PIECE, size), (D, 0, (many + 1) * PIECE),
                                            [(D, c * size + PIECE, (many + 1) * PIECE) for c in range(2)], now=False)
                 wait(gates)                                        # x of the second product is complete
                 start(wide)
                 wait(rows)
             else:                                                  # B: [chunk][16][plan, 2 x (gates, queries)]. D: [chunk]{[16][plan, x], [16] results}
-                heads, head, block, *keys = shape
-                size, before = PAIRS * (5 * PIECE + 16 * RESULT), None
+                passes, heads, head, block, *keys = shape
+                size, before = PAIRS * (5 * PIECE + passes * 8 * RESULT), None
                 for c in range(chunks):
                     received = [tasks(f"r{i}", [(D, c * size + (i * 5 + 1) * PIECE + p * 2 * PART, [2, 2, PART], [PART, 4 * PART, 1], BdIteration(2, 8 * PART))], 2, True)
                                 for i in range(PAIRS) for p in range(2)]
@@ -240,13 +243,13 @@ with mlir_mod_ctx() as ctx:
                         wait(before[0])
                         free(before[1])
                     before = received, sent
-                keep(2 * chunks, 4)
+                keep(passes * chunks, 4)
                 if two:                                            # the descriptors of the first chunk are free
-                    rows, wide = product(2, 4, 0, (D, PAIRS * 5 * PIECE, size), (D, 0, 5 * PIECE), [(D, c * size + PIECE, 5 * PIECE) for c in range(2)], now=False)
+                    rows, wide = product(passes, 4, 0, (D, PAIRS * 5 * PIECE, size), (D, 0, 5 * PIECE), [(D, c * size + PIECE, 5 * PIECE) for c in range(2)], now=False)
                     wait(before[0])
                     start(wide)
                 else:
-                    rows, wide = product(2, 4, 0, (D, PAIRS * 5 * PIECE, size), (D, 0, 5 * PIECE), [(D, PIECE, 5 * PIECE)] * 2, now=False)
+                    rows, wide = product(passes, 4, 0, (D, PAIRS * 5 * PIECE, size), (D, 0, 5 * PIECE), [(D, PIECE, 5 * PIECE)] * 2, now=False)
                     wait(before[0])
                     start(wide)
                 wait(rows)

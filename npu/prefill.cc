@@ -136,7 +136,7 @@ NOINLINE void attend(const int32 *q, const int32 *k, const int32 *v, float *out,
     }
   }
 }
-#ifdef MODEL_QWEN3
+#if FIRST_APART
 // Without gates. to = from * f for the 128 numbers of 4 tokens
 NOINLINE void scale(float *to, const float *from, int step, const D &f) {
   for (int i = 0; i < 16; i++) chess_prepare_for_pipelining {
@@ -216,7 +216,7 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
   int32 *const own = second ? e1 : e0;
   const int own_free = 48 + (second ? 12 : 6), own_full = own_free + 1, theirs_free = second ? 6 : 32 + 12, theirs_full = theirs_free + 1;
   float *const sums = (float *)own + 1152;                         // behind the queries
-#ifndef MODEL_QWEN3
+#if !FIRST_APART
   float *const gates = sums + 256;
 #endif
 
@@ -230,7 +230,7 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
       acquire_greater_equal(own_free, 1);
       for (int pass = 0; pass < p.passes; pass++) {
         skip(half * 3);
-#ifdef MODEL_QWEN3
+#if FIRST_APART
         const float *weights = (const float *)take();
         start(sum, sums, weights + second * 256, weights + 512);
 #else
@@ -243,7 +243,7 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
           used();
         }
         skip(!half * 3);
-#ifndef MODEL_QWEN3
+#if !FIRST_APART
         clear(sum, 64);
         clear(sums, 4);
 #endif
@@ -253,7 +253,7 @@ extern "C" __attribute__((minsize)) void run(int32 *w0, int32 *w1, int32 *w2, in
           attend(own, k, v, sum, sums, d, p.window);
           used(), used();
         }
-#ifdef MODEL_QWEN3
+#if FIRST_APART
         finish(sum, sums);
 #else
         finish(sum, sums, gates);

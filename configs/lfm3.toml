@@ -1,0 +1,43 @@
+# LFM3-1.7B. The names of the numbers are those of config.json on Hugging Face where it has them.
+name = "LFM3-1.7B"
+
+[model]
+architecture = "lfm3"                      # general.architecture in the GGUF file
+layers = "cc fcsc fcsc fcsc fcsc fcsc fc"  # c: short convolution, f: attention to all tokens, s: attention to a sliding window
+hidden_size = 2048
+intermediate_size = 7680
+num_attention_heads = 16
+num_key_value_heads = 4
+head_dim = 128
+vocab_size = 128000
+norm_eps = 1e-5
+post_norms = true                          # a norm behind the products whose results are added to the residual
+gates = true                               # a gate for every head of the attention
+rope_theta = 1e6
+partial_rotary_factor = 0.5                # of the attention to all tokens
+sliding_window = 256
+sliding_rope_theta = 1e4
+conv_L_cache = 7                           # tokens of a short convolution
+control_tokens = [124893, 14]              # <|pad|> to <|tool_call_end|>: the first one and their number. Their logits are always exact
+
+[files]                                    # URL and SHA-256
+weights = ["https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf",
+           "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"]
+tokenizer = ["https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/tokenizer.json",
+             "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"]
+# The draft model LFM3-1.7B-DFlash2: engine/draft.h
+draft = ["https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2-GGUF/resolve/d061c25fbbc1c516a1e0ff077e0195bf860d2277/LFM3-1.7B-DFlash2-Q4_0.gguf",
+         "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707"]
+# The archive with the kernels and engine.dll in the release
+prebuilt = ["HIJU-LFM3-1.7B-win-x64.zip", "10703c7666e6cc8834620e516e3f34d96d65f655edd76422f2a4a141acb40b5e"]
+
+[chat]
+stops = [124900]                           # the tokens that end an answer
+think = 124901
+end_think = 124902
+start = "<|startoftext|>"                  # of the conversation
+thinking = "<think>"                       # start of an answer with reasoning
+answering = "<think></think>"              # start of an answer without reasoning
+past = "<think></think>"                   # start of the earlier answers. They stay in the context without their reasoning
+usual = { temperature = 0.1, top_k = 50, penalty = 1.1 }
+direct = { temperature = 0.1, top_k = 50, penalty = 1.1 }  # without reasoning

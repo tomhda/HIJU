@@ -39,11 +39,11 @@ INLINE void squares(const A &v, A &sum) {
   sum = aie::mac(sum, d.hi, d.lo);
   sum = aie::mac(sum, d.hi, d.lo);
 }
-SMALL NOINLINE void sum_squares(const float *x, float *out) {         // of 4 groups, for every token
+SMALL NOINLINE void sum_squares(const float *x, float *out) {         // of kGroups groups, for every token
   for (int q = 0; q < 4; q++) {
     A s = aie::zeros<accfloat, 32>();
     const float *__restrict p = x + q / 2 * kUnitFloats + q % 2 * 32;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 4 * kGroups; i++) {
       squares(load(p), s);
       p += 2 * kUnitFloats;
     }
@@ -106,7 +106,7 @@ SMALL NOINLINE void factors(const float *sums, float *norm) {
 // residual += own * post norm weight * factor
 SMALL NOINLINE void add(const float *weight, const float *own, const float *norm, float *h) {
   const Norm *n = (const Norm *)norm;
-  for (int u = 0; u < 32; u++) {
+  for (int u = 0; u < 8 * kGroups; u++) {
     const D w = rows(weight + u / 2 * 8);
     for (int i = 0; i < 2; i++) {
       const int q = four(u, i);
@@ -118,12 +118,12 @@ SMALL NOINLINE void add(const float *weight, const float *own, const float *norm
   }
 }
 SMALL NOINLINE void add(const float *own, float *h) {                // the same without a norm
-  for (int i = 0; i < 4 * kGroupFloats; i += 32) aie::store_v(h + i, A(aie::add(load(own + i), aie::load_v<32>(h + i))).to_vector<float>());
+  for (int i = 0; i < kGroups * kGroupFloats; i += 32) aie::store_v(h + i, A(aie::add(load(own + i), aie::load_v<32>(h + i))).to_vector<float>());
 }
-// x = residual * norm weight * factor. work: 4 groups, x as float32
+// x = residual * norm weight * factor. work: kGroups groups, x as float32
 SMALL NOINLINE void normalize(const float *weight, const float *h, const float *norm, int32 *narrow, float *work, const int32 *constant) {
   const Norm *n = (const Norm *)norm;
-  for (int r = 0; r < 4; r++) {
+  for (int r = 0; r < kGroups; r++) {
     for (int u = 0; u < 8; u++) {
       const D w = rows(weight + r * 32 + u / 2 * 8);
       for (int i = 0; i < 2; i++) {
@@ -198,7 +198,8 @@ SMALL NOINLINE void mix(const float *base, const float *factor, float *x, float 
 }
 
 // ---------------------------------------------------------------- data movement
-constexpr int kAhead = 4;           // parts sent before the first one is used
+constexpr int kAhead = kGroups;     // parts sent before the first one is used. More would send `extra` before it is there: see feed_forward()
+constexpr int kExtra = kGroups;     // the part behind those of the residual, if `mixed`
 
 // Like Ring in pair.h, but one function for all of them: the program memory is almost full.
 struct Buffers {
@@ -225,7 +226,7 @@ struct Core {
   int32 *narrow, *extra;
   float *norm, *factor;             // factor: one group, the factors of mix()
   int32 *constant;
-  // The parts to send: 4 of `narrow`, again and again; if `mixed`, followed by `extra` from the second time on.
+  // The parts to send: `narrow`, again and again; if `mixed`, followed by `extra` from the second time on.
   int32_t left, slot, slots, mixed;
 
   NOINLINE_MEMBER const int32 *weights() {
@@ -241,17 +242,18 @@ struct Core {
   NOINLINE_MEMBER void send() {
     if (left == 0) return;
     left--;
-    move(slot == 4 ? extra : narrow + slot * (kPartBytes / 4), y.take(), kPartBytes);
+    move(slot == kExtra && (kMixedGroups == kGroups || mixed) ? extra : narrow + slot * (kPartBytes / 4), y.take(), kPartBytes);
     y.give();
     if (++slot == slots) {
       slot = 0;
-      slots = 4 + mixed;
+      slots = kGroups + mixed;
     }
   }
-  SMALL NOINLINE_MEMBER void start(int parts, int with_extra) {
+  // kColumns: groups of 512 columns of x, all in `narrow`
+  template <int kColumns = kGroups> SMALL NOINLINE_MEMBER void start(int parts, int with_extra) {
     left = parts;
     slot = 0;
-    slots = 4;
+    slots = kColumns;
     mixed = with_extra;
     for (int i = 0; i < kAhead; i++) send();
   }
@@ -272,9 +274,9 @@ struct Core {
     }
     send();
   }
-  NOINLINE_MEMBER void multiply_all(float *groups, int count) {
+  template <int kColumns = kGroups> NOINLINE_MEMBER void multiply_all(float *groups, int count) {
     clear(groups, count);
-    for (int i = 0; i < 4; i++) multiply(groups, count);
+    for (int i = 0; i < kColumns; i++) multiply(groups, count);
   }
   SMALL NOINLINE_MEMBER void result(const float *groups, int count) {
     for (int i = 0; i < count; i++) {
@@ -282,7 +284,7 @@ struct Core {
       r.give();
     }
   }
-  // norm = 1 / rms of 2,048 values of every token
+  // norm = 1 / rms of kDim values of every token
   SMALL NOINLINE_MEMBER void measure(const float *groups) {
     alignas(64) float sums[16] = {};
     sum_squares(groups, (float *)y.take());
@@ -354,28 +356,28 @@ struct Core {
   }
   SMALL NOINLINE_MEMBER void feed_forward(int blocks, bool shifted) {
     float *a = own, *b = own + kGroupFloats, *down = own + 2 * kGroupFloats;
-    clear(down, 4);
+    clear(down, kGroups);
     if (kShifts && shifted) clear(factor, 1);
-    start(5 * blocks - 1, 1);
+    start((kGroups + 1) * blocks - 1, 1);
     for (int i = 0; i < blocks; i++) {
       multiply_all(a, 2);
       gate(a, b, extra, constant);
       if (kShifts && shifted) shift_inputs(a, i, factor);
       if (i + 1 == blocks) {        // `narrow` is not needed again
         left = 1;
-        slot = 4;
+        slot = kExtra;
         send();
       }
-      if (i > 0) multiply(down, 4); // the products with the x of the round before
+      if (i > 0) multiply(down, kGroups); // the products with the x of the round before
     }
     if (kShifts && shifted) {
       to_parts(factor, extra, constant);
       left = 1;
-      slot = 4;
+      slot = kExtra;
       send();
-      multiply(down, 4);
+      multiply(down, kGroups);
     }
-    multiply(down, 4);
+    multiply(down, kGroups);
     residual(down, blocks != kBlocks);
   }
 };
@@ -438,17 +440,25 @@ extern "C" SMALL void RUN(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4,
         c.mix_in();
       } else {
         const bool attention = op == kStepAttention;
-        c.start(attention ? 8 : 4, 0);
-        c.multiply_all(own, 4);
+        if constexpr (kMixedGroups == kGroups) {
+          c.start(attention ? 2 * kGroups : kGroups, 0);
+          c.multiply_all(own, kGroups);
+        } else if (attention) {
+          c.start(2 * kGroups, 0);
+          c.multiply_all(own, kMixedGroups);
+        } else {
+          c.start<kMixedGroups>(kMixedGroups, 0);
+          c.multiply_all<kMixedGroups>(own, kGroups);
+        }
         if (attention) {
-          c.result(own, 4);
-          c.multiply_all(own, kInputGroups - 4);
-          c.result(own, kInputGroups - 4);
+          c.result(own, kMixedGroups);
+          c.multiply_all(own, kInputGroups - kMixedGroups);
+          c.result(own, kInputGroups - kMixedGroups);
         } else {
           c.residual(own, op == kStepMixOutput);
         }
       }
     }
-    c.result(h, 4);
+    c.result(h, kGroups);
   }
 }

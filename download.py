@@ -1,7 +1,7 @@
 """Download the weights and the tokenizer into local/ (1.1 GB), and the prebuilt files of this version into build/.
 
-Usage: python download.py [qwen3] [--draft]
-qwen3: for Qwen3-1.7B, into local/qwen3/ and build/qwen3/. Otherwise for LFM3-1.7B
+Usage: python download.py [MODEL] [--draft]
+MODEL: the name of a file in configs/, for example qwen3 for Qwen3-1.7B, into local/qwen3/ and build/qwen3/. Otherwise for LFM3-1.7B
 --draft: also the draft model LFM3-1.7B-DFlash2 (232 MB)"""
 import hashlib
 from pathlib import Path
@@ -9,7 +9,7 @@ import sys
 import urllib.request
 import zipfile
 
-from models import DRAFT, MODELS
+from models import MODELS, choose
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
@@ -55,12 +55,11 @@ def prebuilt(model):
 
 
 if __name__ == "__main__":
-    name = "qwen3" if "qwen3" in sys.argv[1:] else "lfm3"
-    model = MODELS[name]
-    if "--draft" in sys.argv[1:] and name != "lfm3":
+    model = MODELS[choose(sys.argv[1:], "--draft")]
+    if "--draft" in sys.argv[1:] and not model.draft:
         raise SystemExit("--draft is for LFM3-1.7B only")
     fetch("model.gguf", *model.weights, model.local)
     fetch("tokenizer.json", *model.tokenizer, model.local)
     if "--draft" in sys.argv[1:]:
-        fetch("draft.gguf", *DRAFT)
+        fetch("draft.gguf", *model.draft, model.local)
     prebuilt(model)

@@ -6,7 +6,7 @@ The stream of a core alternates between the weights and the keys and values of t
 layer with attention its keys and values and [output projection, feed-forward block, the stages up to the next attention]. A task repeats a chain of
 descriptors for that, and each repetition moves on by a layer (Qwen3) or by two of them (LFM3: one with all tokens, one with a window).
 Arguments of a run: A weights [16 streams], B keys and values, D results [2 tokens].
-    Qwen3  B: [heads][layers][32 positions][3 pieces]. The first layers have offsets behind their weights (kShifts in layout.h), so their parts are longer.
+    Qwen3  B: [heads][layers][32 positions][3 pieces]. The first layers can have offsets behind their weights (kShifts in layout.h), so their parts are longer.
     LFM3   B: [32 positions][heads][layers with attention][4 pieces and a gap]. A distance in a descriptor is at most 2^20 words. So a part of the
            weights is six blocks, and the blocks of five parts take turns in the memory: see Run::chunk() in engine.cpp.
 The host writes the lengths and some places in B into the instruction stream (engine.cpp): PIECES, WINDOW, STRIDE and START only mark them."""
@@ -18,27 +18,29 @@ from aie.extras.dialects import arith, memref
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
 from aie.helpers.dialects.scf import _for as loop
+from shape import CHUNK, PIECES, START, STRIDE, WINDOW, read
 
-model, (last, rounds, stride) = sys.argv[1], map(int, sys.argv[2:5])  # chunks behind the last keys, result rounds, chunks between the streams
+# The name of a file in configs/, then `head` or `no_head`: with the output layer or without it
+shape, no_head = read(sys.argv[1]), sys.argv[2] == "no_head"
+places, stride, head, rounds = shape.decode                      # stride: chunks between the streams, rounds: of the results
+last = stride - places[-1] - no_head * head                      # chunks behind the last keys
+rounds -= no_head * shape.head_rounds
 i32 = lambda n: np.ndarray[(n,), np.dtype[np.int32]]
 f32 = lambda n: np.ndarray[(n,), np.dtype[np.float32]]
 P, C = ObjectFifoPort.Produce, ObjectFifoPort.Consume
 CORES, GROUP, SETS = 16, 4, 2
-W, BLOCK, STATE, NARROW, WIDE = 2304, 64, 208 if model == "qwen3" else 304, 1088, 4096  # words, as in layout.h and decode.cc
-# FIRST, NEXT: chunks before the first keys, between those of two layers. PIECES, WINDOW, STRIDE, START: marks, in units of 32 positions
-PIECES, WINDOW, STRIDE, START = 102, 106, 131, 137
-if model == "qwen3":
-    LAYERS, SHIFTED, FIRST, NEXT, OFFSETS, KEYS = 28, 3, 37, 195, 4, 3456  # SHIFTED: layers with offsets, OFFSETS: their chunks. KEYS: words for 32 positions
-else:
-    HEADS, LAYERS, FIRST, NEXT, KEYS, STEP = 4, 11, 527, 474, 4608, 5120   # STEP: KEYS with the gap
-    PARTS, TURNS = 6, (LAYERS - 1) // 2                                    # blocks of a part of the weights, parts that take turns
+W, BLOCK, STATE, NARROW, WIDE = CHUNK, 64, shape.state_words, 1088, 4096  # words, as in layout.h and decode.cc
+# FIRST, NEXT: chunks before the first keys, between those of two layers. LAYERS: with attention. KEYS, STEP: words for 32 positions, and with the gap
+HEADS, LAYERS, FIRST, NEXT, KEYS, STEP = shape.num_key_value_heads, len(places), shape.first, shape.next, shape.key_words, shape.key_step
+SHIFTED, OFFSETS = shape.q4_1_layers, shape.groups                      # layers with offsets, their chunks
+PARTS, TURNS = 6, (LAYERS - 1) // 2                                    # with a window: blocks of a part of the weights, parts that take turns
 
 with mlir_mod_ctx() as ctx:
     @device(AIEDevice.npu2)
     def design():
         n32 = np.int32
         f = {name: external_func(name, inputs=args, link_with="decode.o") for name, args in dict(
-            open=[i32(STATE), f32(2048), i32(NARROW), i32(WIDE), f32(384), n32, n32],
+            open=[i32(STATE), f32(shape.hidden_size), i32(NARROW), i32(WIDE), f32(384), n32, n32],
             next=[i32(STATE)],
             take_chunk=[i32(STATE), n32, i32(W)],
             pass_own=[i32(STATE), n32, f32(32)],
@@ -65,7 +67,7 @@ with mlir_mod_ctx() as ctx:
 
         def program(set, n, t):
             name = f"{set}_{n}"
-            state, h, own = buffer(t, i32(STATE), name=f"state{name}"), buffer(t, f32(2048), name=f"h{name}"), buffer(t, f32(384), name=f"own{name}")
+            state, h, own = buffer(t, i32(STATE), name=f"state{name}"), buffer(t, f32(shape.hidden_size), name=f"h{name}"), buffer(t, f32(384), name=f"own{name}")
             narrow, wide, block = (buffer(t, i32(size), name=f"{kind}{name}") for kind, size in (("narrow", NARROW), ("wide", WIDE), ("block", BLOCK)))
             out_of, everything, port = y[set], every[set], C if set else P
 
@@ -123,14 +125,15 @@ with mlir_mod_ctx() as ctx:
             line = lambda buffer, offset, words: (buffer, offset, [1, 1, words], [0, 0, 1], words)
             done = [task(f"every{s}", [line(D, s * results, results)], token=True) for s in range(SETS)]
 
-            def qwen3(i, at):                                    # two cores share a head: each one takes every other block of 32 positions
+            def one_kind(i, at):                                 # two cores share a head: each one takes every other block of 32 positions
                 keys = lambda layer: (B, ((i // 2 * LAYERS + layer) * STRIDE + i % 2) * KEYS, [PIECES, 6, KEYS // 6], [2 * KEYS, KEYS // 6, 1], STRIDE * KEYS)
                 for layer, count, chunks in (0, SHIFTED, NEXT + OFFSETS), (SHIFTED, LAYERS - 1 - SHIFTED, NEXT):
-                    task(f"w{i}", [keys(layer), line(A, at, chunks * W)], count)
+                    if count:
+                        task(f"w{i}", [keys(layer), line(A, at, chunks * W)], count)
                     at += count * chunks * W
                 task(f"w{i}", [keys(LAYERS - 1), line(A, at, last * W)])
 
-            def lfm3(i, at):                                     # four cores share a head: each one takes every fourth block of 32 positions
+            def two_kinds(i, at):                                # four cores share a head: each one takes every fourth block of 32 positions
                 around = HEADS * LAYERS * STEP                   # from 32 positions to the next ones
                 keys = lambda layer: (B, i % 4 * around + (i // 4 * LAYERS + layer) * STEP + layer % 2 * START * around,
                                       [WINDOW if layer % 2 else PIECES, 8, KEYS // 8], [4 * around, KEYS // 8, 1], 2 * STEP)
@@ -141,7 +144,7 @@ with mlir_mod_ctx() as ctx:
 
             for i in range(CORES):
                 task(f"w{i}", [line(A, i * step, FIRST * W)])
-                (qwen3 if model == "qwen3" else lfm3)(i, i * step + FIRST * W)
+                (two_kinds if shape.sliding else one_kind)(i, i * step + FIRST * W)
             for t in done:
                 dma_await_task(t)
 

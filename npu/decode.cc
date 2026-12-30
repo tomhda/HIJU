@@ -5,19 +5,19 @@
 // The keys and values have the format of prefill.cc, with another 8 bits (kKeyPieces). query = rotated query / sqrt(128) / ln 2.
 // Qwen3, where the first token gets most of the attention: key = (rotated key - shift) / even, and the query * even. shift: the key of the second token.
 // The tokens whose keys are not in the memory yet, and this first token, are computed with float32 values here.
+#include "layout.h"
 #define ROLLED _Pragma("clang loop unroll(disable)")               // the program memory is almost full
 #define SHARED static __attribute__((noinline))
 #define SMALL __attribute__((minsize))
-#ifdef MODEL_QWEN3                                                  // faster. There is room for it
-#define CALLED INLINE
-#define CALLED_SMALL INLINE
-#define SMALLER
-#else
+#if SMALL_CODE                                                      // see shape.py
 #define CALLED NOINLINE
 #define CALLED_SMALL NOINLINE SMALL
 #define SMALLER SMALL
+#else                                                               // faster
+#define CALLED INLINE
+#define CALLED_SMALL INLINE
+#define SMALLER
 #endif
-#include "layout.h"
 #include "pair.h"
 #include "weights.h"
 
@@ -81,7 +81,7 @@ INLINE F at(const float *p) { return aie::load_v<32>(p); }
 // v = rotated normal(v) * weight
 NOINLINE SMALL void prepare(float *v, const float *weight, const Core &c) {
   const bool half = kSlides && c.stage.attention == 1;             // see kAngles
-  const F k = inverse_rms_of(times(repeat(dot(v, v)), repeat(2048.0f / kHead)));
+  const F k = inverse_rms_of(times(repeat(dot(v, v)), repeat(float(kDim) / kHead)));
   for (int i = 0; i < kHead; i += 32) aie::store_v(v + i, times(times(at(v + i), at(weight + i)), k));
   const float *cos = c.turn.cos + (half ? 64 : 0), *sin = c.turn.sin + (half ? 64 : 0);
   for (int i = 0; i < (half ? 32 : 64); i += 32) {
@@ -174,12 +174,12 @@ INLINE int32_t order(float v) {                                    // integers i
 // ---------------------------------------------------------------- attention
 // Take the queries, the key, the value and the gates of this core from the results of the products.
 NOINLINE SMALL void take_inputs(const Core &c, int round, const Block *b) {
-  constexpr int kKeyRounds = kKv * kHead / 512;                    // behind 4 rounds of queries. The values follow, then the gates
+  constexpr int kKeyRounds = kKv * kHead / 512;                    // behind the rounds of the queries. The values follow, then the gates
   Attention &a = *(Attention *)c.wide;
   int count = kQueries * 4;                                        // blocks of 32 numbers
   float *to = a.query[0];
-  if (round >= 4) {
-    round -= 4, count = 4, to = a.key[c.set];
+  if (round >= kMixedGroups) {
+    round -= kMixedGroups, count = 4, to = a.key[c.set];
     if (round >= kKeyRounds) round -= kKeyRounds, to = a.value[c.set];
     if (kGates && round >= kKeyRounds) round -= kKeyRounds, count = 0, to = a.gate;
   }
@@ -361,7 +361,7 @@ CALLED_SMALL void add_square(const float *v, float *squares) {
 // Post norm: the squared sums of the products of all cores
 NOINLINE SMALL void make_square(const Core &c, Block *b) {
   clear(b->wide, 128);
-  ROLLED for (int i = 0; i < 4; i++) add_square(c.own + i * 32, b->wide);
+  ROLLED for (int i = 0; i < kGroups; i++) add_square(c.own + i * 32, b->wide);
   put_sum(b, 0, at(b->wide));
 }
 NOINLINE SMALL void make_residual(const Core &c, int round, Block *b) {
@@ -433,7 +433,7 @@ SMALL void next(int32 *state) {
     if (c.phase == kInit) c.stages = s.stages;
     else if (--c.stages == 0) return phase(kInit, kInitChunks, 0, 0);
     c.round = 0;
-    if (s.rounds > 0) return phase(kRounds, s.sub * 4, 0, s.sends);
+    if (s.rounds > 0) return phase(kRounds, s.sub * kGroups, 0, s.sends);
   }
   phase(kPlain, s.groups * s.group_chunks + 1, kConvolutions > 0 && s.op == kShortConv ? 4 : 0, (kPostNorms ? s.before : 0) + s.blocks);
 }
@@ -459,7 +459,7 @@ SMALL void take_chunk(int32 *state, int32_t i, const int32 *chunk) {
   if (plain && s.wide) from = (const uint8_t *)c.wide, at = kWideX;
   (!plain && s.sends == 2 ? coarse_product : product)((const bfloat16 *)(from + at) + c.column * 512, (const float *)from + c.column * 16, (const uint8_t *)chunk, c.column == 0,
                                                       c.own + c.row * 32);
-  if (++c.column == (plain ? s.group_chunks : 4)) c.column = 0, c.row++;
+  if (++c.column == (plain ? s.group_chunks : kGroups)) c.column = 0, c.row++;
 }
 // The second token sees the first one: 4 parts of its key, then 4 of its value, or of the new states of its short convolution.
 SMALL void pass_own(const int32 *state, int32_t part, float *link) {

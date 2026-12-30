@@ -1,7 +1,7 @@
 """Compare the NPU engine with the official transformers layers (float32, same weights) at every position.
 
-Usage: python check_model.py [qwen3]
-qwen3: Qwen3-1.7B. Otherwise LFM3-1.7B
+Usage: python check_model.py [MODEL]
+MODEL: the name of a file in configs/. Otherwise LFM3-1.7B
 
 The errors are those of all logits and of the 50 largest ones.
 The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back.
@@ -11,17 +11,19 @@ import gc, json, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "engine"))
+sys.path[:0] = [str(ROOT / "engine"), str(ROOT / "npu")]
 import gguf
 import numpy as np
 import torch
 from tokenizers import Tokenizer
 from lfm3 import Engine
-from models import MODELS
+from models import MODELS, choose
+from shape import read
 
 EVERY, CONTEXT, PART, TOP = 8, 4000, 100, 50
-NAME = "qwen3" if "qwen3" in sys.argv[1:] else "lfm3"
-MODEL = MODELS[NAME]
+NAME = choose(sys.argv[1:])
+MODEL, SHAPE = MODELS[NAME], read(NAME)
+NUMBERS = {k: getattr(SHAPE, k) for k in ("vocab_size", "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads", "head_dim")}
 tok = Tokenizer.from_file(str(MODEL.local / "tokenizer.json"))
 chat = lambda s: f"{MODEL.start}<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n"
 table = "\n".join(f"品番{i:03d}: 在庫{(i * 37) % 91}個、単価{(i * 113) % 900 + 100}円" for i in range(1, 31))
@@ -75,11 +77,10 @@ def lfm3():
     """What compare() needs: the number of layers, layer(l) with the names of its weights, inputs(h) for the layers, and the last norm."""
     from transformers.models.lfm3 import modeling_lfm3 as hf
     from transformers.models.lfm3.configuration_lfm3 import Lfm3Config
-    kinds = ["conv" if l < 2 or l % 2 else "sliding_attention" if l % 4 == 0 else "full_attention" for l in range(24)]
-    cfg = Lfm3Config(vocab_size=128000, hidden_size=2048, intermediate_size=7680, num_hidden_layers=24, num_attention_heads=16,
-                     num_key_value_heads=4, head_dim=128, conv_L_cache=7, layer_types=kinds, sliding_window=256, norm_eps=1e-5,
-                     rope_parameters={"full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.5, "rope_theta": 1e6},
-                                      "sliding_attention": {"rope_type": "default", "rope_theta": 1e4}})
+    kinds = [{"c": "conv", "s": "sliding_attention", "f": "full_attention"}[k] for k in SHAPE.layers]
+    cfg = Lfm3Config(**NUMBERS, num_hidden_layers=len(kinds), conv_L_cache=SHAPE.conv_L_cache, layer_types=kinds, sliding_window=SHAPE.sliding_window, norm_eps=SHAPE.norm_eps,
+                     rope_parameters={"full_attention": {"rope_type": "proportional", "partial_rotary_factor": SHAPE.partial_rotary_factor, "rope_theta": SHAPE.rope_theta},
+                                      "sliding_attention": {"rope_type": "default", "rope_theta": SHAPE.sliding_rope_theta}})
     cfg._attn_implementation = "eager"
     rotary = hf.Lfm3RotaryEmbedding(cfg)
 
@@ -96,18 +97,17 @@ def lfm3():
         where = torch.arange(n)[None]
         far = torch.arange(n)[:, None] - torch.arange(n)[None]
         kinds_of = {"conv": dict(attention_mask=None, position_embeddings=None)}
-        for k, w in (("full_attention", n), ("sliding_attention", 256)):
+        for k, w in (("full_attention", n), ("sliding_attention", SHAPE.sliding_window)):
             mask = torch.zeros(n, n).masked_fill((far < 0) | (far >= w), -torch.inf)[None, None]
             kinds_of[k] = dict(attention_mask=mask, position_embeddings=rotary(h, where, k))
         return lambda l: kinds_of[kinds[l]]
-    return len(kinds), layer, inputs, hf.Lfm3RMSNorm(2048, 1e-5)
+    return len(kinds), layer, inputs, hf.Lfm3RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps)
 
 
 def qwen3():
     from transformers.models.qwen3 import modeling_qwen3 as hf
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
-    cfg = Qwen3Config(vocab_size=151936, hidden_size=2048, intermediate_size=6144, num_hidden_layers=28, num_attention_heads=16,
-                      num_key_value_heads=8, head_dim=128, rms_norm_eps=1e-6, rope_parameters={"rope_type": "default", "rope_theta": 1e6},
+    cfg = Qwen3Config(**NUMBERS, num_hidden_layers=len(SHAPE.layers), rms_norm_eps=SHAPE.norm_eps, rope_parameters={"rope_type": "default", "rope_theta": SHAPE.rope_theta},
                       max_position_embeddings=40960, use_sliding_window=False, tie_word_embeddings=True)
     cfg._attn_implementation = "eager"
     rotary = hf.Qwen3RotaryEmbedding(cfg)
@@ -118,7 +118,7 @@ def qwen3():
         n = h.shape[1]
         extra = dict(attention_mask=torch.full((n, n), -torch.inf).triu(1)[None, None], position_embeddings=rotary(h, torch.arange(n)[None]))
         return lambda l: extra
-    return 28, lambda l: (hf.Qwen3DecoderLayer(cfg, l), names), inputs, hf.Qwen3RMSNorm(2048, 1e-6)
+    return len(SHAPE.layers), lambda l: (hf.Qwen3DecoderLayer(cfg, l), names), inputs, hf.Qwen3RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps)
 
 
 @torch.inference_mode()
@@ -126,7 +126,7 @@ def compare(runs):
     file = gguf.GGUFReader(MODEL.local / "model.gguf")
     tensors = {t.name: t for t in file.tensors}
     get = lambda n: torch.from_numpy(np.array(gguf.dequantize(tensors[n].data, tensors[n].tensor_type), np.float32))
-    count, make, inputs, norm = {"lfm3": lfm3, "qwen3": qwen3}[NAME]()
+    count, make, inputs, norm = {"lfm3": lfm3, "qwen3": qwen3}[SHAPE.architecture]()
     table = get("token_embd.weight")
     states = {name: table[ids][None] for name, (_, ids, *_) in runs.items()}
     extra = {name: inputs(h) for name, h in states.items()}

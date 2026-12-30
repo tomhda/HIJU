@@ -40,9 +40,9 @@ INLINE A mul(const D &a, const D &b) {
 INLINE A mul(const D &a, const B &b) { return aie::mac(A(aie::mul(a.hi, b)), a.lo, b); }
 INLINE A plus(const A &a, float v) { return aie::add(a, aie::broadcast<float, 32>(v)); }
 
-// 1 / sqrt(s / 2048 + kEps)
+// 1 / sqrt(s / kDim + kEps)
 INLINE D inverse_rms(const F &s) {
-  const D m = split(plus(mul(split(acc(s)), all(1.0f / 2048)), kEps));
+  const D m = split(plus(mul(split(acc(s)), all(1.0f / kDim)), kEps));
   A mean = aie::mul(m.hi, all(1.0f));
   mean = aie::mac(mean, m.lo, all(1.0f));
   const I bits = mean.to_vector<float>().cast_to<int32>();
