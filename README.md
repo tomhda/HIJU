@@ -44,17 +44,17 @@ The code task asked the model to rename the Python attribute `last` to `previous
 
 ### Qwen3-1.7B
 
-These benchmarks ran on the same processor, with the NPU in Default mode.
+These benchmarks ran on the same processor, with the NPU in Performance mode. HIJU and FastFlowLM ran alternately. HIJU loaded a Q4_0 GGUF file, and FastFlowLM loaded its own file for `qwen3:1.7b`.
 
-| Prompt | Prefill | Decode, 200 tokens | Total |
-|---|---:|---:|---:|
-| Question, 23–33 tokens | 37 ms | 73 tok/s | 2.77 s |
-| Document, 128 tokens | 70 ms | 73 tok/s | 2.78 s |
-| Document, 512 tokens | 114 ms | 71 tok/s | 2.92 s |
-| Document, 1,024 tokens | 188 ms | 68 tok/s | 3.11 s |
-| Document, 3,000 tokens | 611 ms | 56 tok/s | 4.16 s |
+| Prompt | Prefill<br>HIJU | Prefill<br>FastFlowLM 1.0.18 | Total, 200 tokens<br>HIJU | Total, 200 tokens<br>FastFlowLM 1.0.18 |
+|---|---:|---:|---:|---:|
+| Question, 23–33 tokens | **37 ms** | 527 ms | **2.73 s**<br>74 tok/s | 4.73 s<br>47 tok/s |
+| Document, 128 tokens | **71 ms** | 551 ms | **2.80 s**<br>73 tok/s | 5.01 s<br>46 tok/s |
+| Document, 512 tokens | **114 ms** | 852 ms | **2.92 s**<br>71 tok/s | 5.31 s<br>45 tok/s |
+| Document, 1,024 tokens | **195 ms** | 1,184 ms | **3.12 s**<br>68 tok/s | 5.92 s<br>42 tok/s |
+| Document, 3,000 tokens | **609 ms** | 2,184 ms | **4.15 s**<br>56 tok/s | 7.96 s<br>34 tok/s |
 
-Each length ran once with an English and once with a Japanese prompt, and the table shows the averages. We used greedy decoding, disabled reasoning and did not predict tokens. Average CPU usage during decode was 0.2 to 0.3 cores.
+The total includes prompt processing and generation, and the second line measures generation alone. Each value is the median of four runs, two with an English and two with a Japanese prompt. We used greedy decoding, disabled reasoning and did not predict tokens. Average CPU usage of HIJU during decode was 0.2 to 0.3 cores.
 
 [Performance by input length and task, including CPU usage](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 

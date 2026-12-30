@@ -227,11 +227,11 @@ The prefill test first processes other tokens and returns to a saved state, whic
 | Processing | Positions | Same argmax | Relative L2 error of the 50 largest logits | Relative L2 error of all logits |
 |---|---|---:|---:|---:|
 | Decode only | 232 generated tokens | 232 / 232 | | |
-| Decode only | All 921 positions | 918 / 921 | | 0.24–0.40 (every 8th position) |
+| Decode only | All 921 positions | 918 / 921 | | 0.24–0.41 (every 8th position) |
 | `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
-| Prefill, then decode | 195 positions from the end of the prompts with 19–29 tokens | 195 / 195 | 0.0045–0.0060 | 0.23 |
-| Prefill, then decode | 41 positions from the end of the prompt with 621 tokens | 41 / 41 | 0.026 | 0.24 |
-| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 79 / 80 | 0.014 | 0.27 |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–29 tokens | 195 / 195 | 0.0044–0.0064 | 0.23 |
+| Prefill, then decode | 41 positions from the end of the prompt with 621 tokens | 41 / 41 | 0.025 | 0.24 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 79 / 80 | 0.013 | 0.27 |
 
 At the four positions with a different argmax, the reference logits of the two tokens differ by at most 0.052. The largest error of the 50 largest logits is 0.052 with the 621-token prompt and 0.12 in the context of 4,000 tokens.
 

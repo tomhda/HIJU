@@ -144,13 +144,9 @@ NOINLINE SMALL void add_scaled(const float *v, float weight, float *to) {
   const D w = split(acc(aie::broadcast<float, 32>(weight)));
   for (int i = 0; i < kHead; i += 32) aie::store_v(to + i, mac(load(to + i), split(load(v + i)), w).to_vector<float>());
 }
-// The function of simd.h with the functions from here: the program memory is almost full.
+// 1 / (1 + exp(-g)) with the functions from here: the program memory is almost full.
 INLINE F small_sigmoid(const F &g) {
-  const I bits = g.cast_to<int32>();
-  const F minus = aie::bit_or(bits, aie::broadcast<int32, 32>(int32(0x80000000))).cast_to<float>();
-  const F e = power(times(aie::max(minus, aie::broadcast<float, 32>(-40.0f)), aie::broadcast<float, 32>(1.4426950f)));
-  const F q = one_over(plus(acc(e), 1.0f).to_vector<float>());
-  return aie::select(q, times(q, e), aie::lt(bits, aie::zeros<int32, 32>()));
+  return one_over(plus(acc(power(times(g, aie::broadcast<float, 32>(-1.4426950f)))), 1.0f).to_vector<float>());
 }
 INLINE int32_t order(float v) {                                    // integers in the order of the numbers
   const int32_t i = std::bit_cast<int32_t>(v);
