@@ -79,6 +79,7 @@ The logits of two tokens computed at once differ from those of single tokens by 
 With `--draft`, `chat.py` uses speculative decoding with [DFlash2](https://huggingface.co/LiquidAI/LFM3-1.7B-DFlash2), a draft model with 5 layers that predicts a block of 15 tokens in one forward pass. Its inputs are the residuals after layers 2, 6, 10, 18 and 22 of LFM3-1.7B, counted from 0.
 
 - The matrix products, convolutions, feed-forward blocks and RMSNorm of the draft model run on the NPU, in the same xclbin as the forward pass of `Engine.follow()`. The attention runs on the CPU.
+- A prediction consists of 6 NPU runs, with the attention between them. Each run returns the values that the next one needs to the host. Another program can use the NPU between two runs, and the core memories lose their contents then.
 - `Engine.guesses()` arranges the 15 most probable predictions as a tree. `Engine.follow()` verifies all branches in one forward pass and accepts the longest one that matches the drawn tokens.
 - Prefill with up to 64 tokens and `Engine.follow()` extract the residuals on the NPU. Prefill with more than 64 tokens takes them from the CPU, which holds the residual stream there.
 - `chat.py` uses the predictions from repeated text instead when they have recently been right more often.

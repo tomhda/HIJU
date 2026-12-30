@@ -15,7 +15,7 @@ PREFILL_KEYS, PREFILL_HEAD = (101, 107), 56320                     # marks of pr
 # The instruction streams that engine.cpp knows, in the order of its enum
 NAMES = ("decode", "decode_no_head", "prompt_first", "prompt_middle", "prompt_middle_shifted", "prompt_last", "follow_last", "follow_head",
          "tap_middle", "tap_last", "tap_follow_last", "draft_first", "draft_middle", "draft_last", "draft_context", "draft_join")
-DRAFT = dict(draft_first=(73, 11), draft_middle=(404, 11), draft_last=(339, 4), draft_context=(120, 18), draft_join=(97, 15))  # engine/draft.h
+DRAFT = dict(draft_first=(73, 12), draft_middle=(404, 13), draft_last=(339, 5), draft_context=(120, 18), draft_join=(97, 15))  # engine/draft.h
 up = lambda a, b: -(-a // b)
 
 

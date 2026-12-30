@@ -315,10 +315,12 @@ struct Core {
     normalize(weight, h, norm, narrow, own, constant);
     used();
   }
-  // Draft model: x is in `narrow` and `own`. The product gives the factors, for both ends of the block that starts here.
+  // Draft model: x is in `narrow` and `own`. The product gives the factors, for both ends of the block that starts here. The other end can be
+  // in the next run. The host keeps the factors until then: another program can use the cores between two runs.
   SMALL NOINLINE_MEMBER void mix_in() {
     start(4, 0);
     multiply_all(factor, 1);
+    result(factor, 1);
     const ResidualTail *tail = (const ResidualTail *)weights();
     mix(tail->base[0][0], factor, own, nullptr, own + 4 * kGroupFloats);
     all_parts(own);
@@ -422,6 +424,7 @@ extern "C" SMALL void RUN(int32 *w0, int32 *w1, int32 *w2, int32 *w3, int32 *w4,
       const float *groups = (const float *)piece + kInitGroups / 4;
       const int at = i % 2 * 2;
       if (i / 2 == second) move(groups, h + at * kGroupFloats, 2 * kGroupBytes);
+      if (kDrafts && !second && i / 2 == 1) move(piece, factor + kGroupFloats / 2 + at * 64, kInitGroups);   // for residual()
       if (i / 2 == 2 + second) {
         move(groups, own + at * kGroupFloats, 2 * kGroupBytes);   // for mix_in()
         for (int k = 0; k < 2; k++) to_parts(groups + k * kGroupFloats, narrow + (at + k) * (kPartBytes / 4), constant);

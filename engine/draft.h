@@ -258,7 +258,8 @@ void read_context() {
     known_ += count;
   }
 }
-void draft_attention(DraftLayer& d, int shape, Lane& lane) {
+// from: the first group of the results behind those of mix_in()
+void draft_attention(DraftLayer& d, int shape, int from, Lane& lane) {
   static const Tree everyone = [] {
     Tree t;
     std::fill_n(t.below, kCoreTokens, __mmask16(0xffff));
@@ -271,13 +272,13 @@ void draft_attention(DraftLayer& d, int shape, Lane& lane) {
       float* values = &lane.y[size_t(t) * kInputs];
       for (int r = 0; r < 6; r++)
         for (int pair = 0; pair < kPairs; pair++)
-          for (int e = 0; e < 4; e++) std::memcpy(values + (r * kPairs + pair) * kRows + e * 8, result(lane.groups, shape, pair, r, t) + unit(t, e), 32);
+          for (int e = 0; e < 4; e++) std::memcpy(values + (r * kPairs + pair) * kRows + e * 8, result(lane.groups, shape, pair, from + r, t) + unit(t, e), 32);
       std::fill_n(values + kDim + 2 * kKv * kHead, kHeads, 100.f);  // open gates
       remember(d.cache, values, position_ + t, lane.angles[t]);
     }
 #pragma omp for schedule(static)
     for (int pair = 0; pair < kPairs; pair++)
-      for (int g = 0; g < 4; g++) std::memcpy(&lane.h[(size_t(pair * 2) * 4 + g) * kGroupFloats], result(lane.groups, shape, pair, 7 + g, 0), kGroupBytes);
+      for (int g = 0; g < 4; g++) std::memcpy(&lane.h[(size_t(pair * 2) * 4 + g) * kGroupFloats], result(lane.groups, shape, pair, from + 7 + g, 0), kGroupBytes);
 #pragma omp for schedule(dynamic)
     for (int job = 0; job < kHeads / 2; job++) attend_batch(d.cache, lane.y.data(), position_, kCoreTokens, job * 2, lane.angles, lane.out.data(), &everyone);
 #pragma omp for schedule(static)
@@ -384,12 +385,19 @@ int draft(int anchor, int most, int* tokens, int* parents, std::span<const int> 
     PromptRun& run = draft_runs_[i];
     give_inputs(run, lane.h.data(), lane.x.data());
     lane.groups = prompt_npu_.execute<float>(run.shape, run.run);
-    if (i < kDraftLayers) draft_attention(draft_[i], run.shape, lane);
+    if (i == kDraftLayers) break;
+    // The factors for the end of the attention block, for the next run: see mix_in() in npu/prompt.cc
+    const int from = i == 0 ? 1 : 2;
+    PromptRun& next = draft_runs_[i + 1];
+    for (int pair = 0; pair < kPairs; pair++)
+      for (int k = 0; k < 2; k++)
+        std::memcpy(next.data + next.offset(pair, 0) + size_t(2 + k) * kPieceBytes, result(lane.groups, run.shape, pair, from - 1, 0) + kGroupFloats / 2 + k * (kInitGroups / 4), kInitGroups);
+    draft_attention(draft_[i], run.shape, from, lane);
   }
 #pragma omp parallel for schedule(static)
   for (int t = 1; t < kCoreTokens; t++) {
     alignas(64) float last[kDim];
-    gather(lane.groups, kDraftLast, 0, t, last);
+    gather(lane.groups, kDraftLast, 1, t, last);
     float* x = &lane.y[size_t(t) * kDim];
     rms_norm(last, draft_norm_.data(), kDim, x);
     spread(x, t, lane.x.data());
