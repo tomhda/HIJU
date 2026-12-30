@@ -98,7 +98,7 @@ def built():
 
 
 def archive():
-    out = OUT / MODELS[MODEL].prebuilt[0]
+    out = OUT / f"HIJU-{MODELS[MODEL].name}-win-x64.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for path in [*built(), ROOT / "LICENSE", ROOT / "NOTICE"]:
             z.write(path, path.name)

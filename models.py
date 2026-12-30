@@ -20,7 +20,6 @@ class Model:
     folder: str  # in local/ and build/
     weights: tuple  # URL and SHA-256
     tokenizer: tuple
-    prebuilt: tuple  # the archive with the kernels and engine.dll in the release, and its SHA-256
     stops: tuple  # the tokens that end an answer
     think: int
     end_think: int
@@ -30,6 +29,7 @@ class Model:
     past: str  # start of the earlier answers. They stay in the context without their reasoning
     usual: Sampling
     direct: Sampling  # without reasoning
+    prebuilt: tuple = None  # the archive with the kernels and engine.dll in the release, and its SHA-256
     draft: tuple = None  # URL and SHA-256 of the draft model
 
     @property

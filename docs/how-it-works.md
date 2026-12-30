@@ -144,6 +144,8 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 
 The draft model requires the dimensions of LFM3-1.7B.
 
+[`configs/qwen3-0.6b.toml`](../configs/qwen3-0.6b.toml) describes Qwen3-0.6B. The release has no prebuilt files for it: `download.py qwen3-0.6b` downloads the weights, and `build.py qwen3-0.6b` builds the kernels and `engine.dll`.
+
 ## Qwen3-1.7B
 
 Qwen3-1.7B has 28 layers, all with attention over the whole context. The two prefill programs, the predictions from the context and the output layer are those described above. A forward pass takes 28 runs in prefill with up to 64 tokens.
@@ -178,14 +180,14 @@ After a failed memory access, the NPU can return wrong results while XRT reports
 | Prefill with more than 64 tokens: projections and the output of the feed-forward block | Last 128 tokens: all 16 groups of rows for 4 tokens. Other chunks: one group for one token | 0.060 | 0.15 |
 | Prefill with more than 64 tokens: gated values of the feed-forward block | 240 of 7,680 channels, computed on the CPU | 0.081 | 0.2 |
 | Prefill with more than 64 tokens: attention | The heads of one key and value head for one token, computed on the CPU | 0.098 | 0.25 |
-| Prefill with up to 64 tokens: input projection of the attention layers | All rows for one token | 0.0001 | 0.005 |
+| Prefill with up to 64 tokens: input projection of the attention layers | All rows for one token | 0.0001 (Qwen3-1.7B: 0.0055) | 0.03 |
 | Decode: input projection of the attention layers | All rows | 0.008 | 0.03 |
 | Decode: attention | The query heads of one key and value head in one layer, computed on the CPU | 0.0002 (Qwen3-1.7B: 0.030) | 0.1 |
 | Decode: output projection of the attention | All rows of the same layer | 0.006 (Qwen3-1.7B: 0.009) | 0.03 |
 | Output layer | All rows | 0.010 | 0.04 |
 | Output layer of `Engine.follow()` | All rows for one token | 0.006 | 0.02 |
 
-Errors are relative to the typical size of the sum. The largest values of prefill and `Engine.follow()` come from 8,096 prompts of JMMLU, GSM8K and other questions with LFM3-1.7B. Those of decode and the output layer come from 5,400 runs with contexts of up to 3,600 tokens. The values for Qwen3-1.7B come from 21,168 comparisons with contexts of up to 3,500 tokens.
+Errors are relative to the typical size of the sum. The largest values of prefill and `Engine.follow()` come from 8,096 prompts of JMMLU, GSM8K and other questions with LFM3-1.7B. Those of decode and the output layer come from 5,400 runs with contexts of up to 3,600 tokens. The values for Qwen3-1.7B come from 21,168 comparisons in decode and 18,004 in prefill, with contexts of up to 3,500 tokens.
 
 In decode, the attention and its output projection are compared for one layer in every run. The layer and the key and value head change from run to run. With Qwen3-1.7B, this comparison takes 0.05 ms per token with 100 tokens in the context and 0.25 ms with 3,500.
 
@@ -199,6 +201,7 @@ In a test that shifted the weights of one pair of cores in decode, the first for
 - The output layer for the NPU is quantized from Q6_K to four levels (−1.5, −0.5, 0.5, 1.5) times a scale for every 64 values, which is their root mean square. The recomputation on the CPU uses the Q6_K values unchanged.
 - Decode converts a 4-bit weight `q` to the bfloat16 value `128 + q` by combining it with `0x4300`. A correction from the sum of the inputs removes the offset.
 - Decode rounds the inputs of matrix products to bfloat16. Prefill with up to 64 tokens represents them as the sum of two bfp16 values, which share an exponent among 8 values and have 8-bit mantissas. Prefill with more than 64 tokens uses one bfp16 value, and the core rounds the products of the 4-bit weights and their scales to bfp16. All of them accumulate in float32.
+- The scales of the 4-bit weights are bfloat16 values with 8 significant bits. Almost all scales in the GGUF file of LFM3-1.7B fit in this format. Those of Qwen3-1.7B have up to 11 significant bits and are rounded.
 - The attention on the NPU uses bfp16 for queries, keys, values and attention weights. In the values, 8 consecutive positions share an exponent. In decode, the keys and values of LFM3-1.7B and the keys of Qwen3-1.7B are sums of two bfp16 values. The exponential function of the softmax and the sigmoid of the feed-forward gates use a float32 polynomial in decode, and bfloat16 instructions of the core in prefill with more than 64 tokens.
 - Products of two float32 values are split into high and low bfloat16 parts.
 

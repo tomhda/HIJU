@@ -62,4 +62,7 @@ if __name__ == "__main__":
     fetch("tokenizer.json", *model.tokenizer, model.local)
     if "--draft" in sys.argv[1:]:
         fetch("draft.gguf", *model.draft, model.local)
-    prebuilt(model)
+    if model.prebuilt:
+        prebuilt(model)
+    else:
+        print(f"The release has no files for {model.name}: build them with build.py")
