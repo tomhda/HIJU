@@ -152,11 +152,9 @@ def main():
         p.error("--draft is for LFM3-1.7B only")
     model, draft = MODELS[args.model], ROOT / "local/draft.gguf" if args.draft else None
     option = "" if args.model == "lfm3" else f" {args.model}"
-    files = [(model.local / "model.gguf", "download.py" + option), (model.local / "tokenizer.json", "download.py" + option),
-             (model.build / "engine.dll", ("download.py" if model.prebuilt else "build.py") + option)]
-    for path, script in files + ([(draft, "download.py --draft")] if draft else []):
+    for path in model.local / "model.gguf", model.local / "tokenizer.json", model.build / "engine.dll", *([draft] if draft else []):
         if not path.is_file():
-            raise SystemExit(f"{path.relative_to(ROOT).as_posix()} is missing: python {script}")
+            raise SystemExit(f"{path.relative_to(ROOT).as_posix()} is missing: python download.py{' --draft' if path == draft else option}")
     engine = Engine(model.local / "model.gguf", context=args.context, drafts=not draft, draft_model=draft, build=model.build)
     chat = Chat(engine, Tokenizer.from_file(str(model.local / "tokenizer.json")), model, args)
     if args.question:

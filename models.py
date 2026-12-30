@@ -18,7 +18,7 @@ class Model:
     folder: str  # in local/ and build/
     weights: tuple  # URL and SHA-256
     tokenizer: tuple
-    prebuilt: bool  # the release has the kernels and engine.dll
+    prebuilt: tuple  # the archive with the kernels and engine.dll in the release, and its SHA-256
     stops: tuple  # the tokens that end an answer
     think: int
     end_think: int
@@ -46,7 +46,8 @@ MODELS = {
                  "43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452"),
         tokenizer=("https://huggingface.co/LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5/tokenizer.json",
                    "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
-        prebuilt=True, stops=(124900,), think=124901, end_think=124902,
+        prebuilt=("HIJU-LFM3-1.7B-win-x64.zip", "0655dfbf00dfe006b920b0724c306b13ad22ef452918f616c9edf0ba731c1dbb"),
+        stops=(124900,), think=124901, end_think=124902,
         start="<|startoftext|>", thinking="<think>", answering="<think></think>", past="<think></think>", usual=LFM3, direct=LFM3),
     "qwen3": Model(
         folder="qwen3",
@@ -54,7 +55,8 @@ MODELS = {
                  "c876f159707a4e4f70e045106c69db15bfc935a4981706fd4f65c6e7ea1e81c5"),
         tokenizer=("https://huggingface.co/Qwen/Qwen3-1.7B/resolve/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e/tokenizer.json",
                    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"),
-        prebuilt=False, stops=(151645, 151643), think=151667, end_think=151668,
+        prebuilt=("HIJU-Qwen3-1.7B-win-x64.zip", "c316a0dc55ffb77b5714d9347c734d55fb4d3be8a589a0304c0135bf6dccfff4"),
+        stops=(151645, 151643), think=151667, end_think=151668,
         start="", thinking="<think>\n", answering="<think>\n\n</think>\n\n", past="",
         usual=Sampling(temperature=0.6, top_k=20, top_p=0.95), direct=Sampling(temperature=0.7, top_k=20, top_p=0.8)),
 }

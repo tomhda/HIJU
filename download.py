@@ -12,19 +12,16 @@ import zipfile
 from models import DRAFT, MODELS
 
 ROOT = Path(__file__).resolve().parent
-LOCAL, BUILD = ROOT / "local", ROOT / "build"
-VERSION, ARCHIVE = "v0.1.0", "HIJU-win-x64.zip"
-PREBUILT = (f"https://github.com/tomhda/HIJU/releases/download/{VERSION}/{ARCHIVE}", "afe70ac13098c7e5cd3267114e44a97a876f94f060e4dfeee3d66e4484f0eb78")
-RELEASE = BUILD / "release.txt"
-# Older engines also used v0.1.0. Identify the actual binaries, not just the version.
-BUILD_ID = f"HIJU {VERSION} {PREBUILT[1]}"
+LOCAL = ROOT / "local"
+VERSION = "v0.2.0"
+RELEASE = "release.txt"  # in the build folder of a model: where its files came from
 
 
 def fetch(name, url, sha256, folder=LOCAL):
     """Download `url` to `folder`/`name` unless it is there, and check its hash."""
     path = folder / name
     if path.is_file():
-        if name != ARCHIVE or hashlib.sha256(path.read_bytes()).hexdigest() == sha256:
+        if path.suffix != ".zip" or hashlib.sha256(path.read_bytes()).hexdigest() == sha256:
             return path
     folder.mkdir(parents=True, exist_ok=True)
     part, digest, done = path.with_name(name + ".part"), hashlib.sha256(), 0
@@ -44,15 +41,17 @@ def fetch(name, url, sha256, folder=LOCAL):
     return path
 
 
-def prebuilt():
+def prebuilt(model):
     """The NPU kernels and engine.dll, unless build.py has built them here."""
-    if (BUILD / "engine.dll").is_file() and (not RELEASE.is_file() or RELEASE.read_text() == BUILD_ID):
+    release, (name, sha256) = model.build / RELEASE, model.prebuilt
+    source = f"HIJU {VERSION} {sha256}"
+    if (model.build / "engine.dll").is_file() and (not release.is_file() or release.read_text() == source):
         return
-    archive = fetch(ARCHIVE, *PREBUILT)
+    archive = fetch(name, f"https://github.com/tomhda/HIJU/releases/download/{VERSION}/{name}", sha256)
     with zipfile.ZipFile(archive) as z:
-        z.extractall(BUILD)
+        z.extractall(model.build)
     archive.unlink()
-    RELEASE.write_text(BUILD_ID)
+    release.write_text(source)
 
 
 if __name__ == "__main__":
@@ -64,7 +63,4 @@ if __name__ == "__main__":
     fetch("tokenizer.json", *model.tokenizer, model.local)
     if "--draft" in sys.argv[1:]:
         fetch("draft.gguf", *DRAFT)
-    if model.prebuilt:
-        prebuilt()
-    elif not (model.build / "engine.dll").is_file():
-        print(f"Next, build the NPU kernels and engine.dll: python build.py {name}")
+    prebuilt(model)

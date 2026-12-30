@@ -99,12 +99,10 @@ py -3.12 -m venv .venv
 .venv\Scripts\python download.py --draft
 ```
 
-Qwen3-1.7B を使う場合は、重みとトークナイザー（1.1 GB）を取得し、「[ソースからのビルド](#ソースからのビルド)」の手順で NPU カーネルをビルドする。
+Qwen3-1.7B を使う場合は、専用の重み、トークナイザー、ビルド済みファイル（計 1.1 GB）を取得する。
 
 ```powershell
 .venv\Scripts\python download.py qwen3
-.venv\Scripts\python -m pip install -r requirements-build.txt
-.venv\Scripts\python build.py qwen3
 ```
 
 ## 使い方

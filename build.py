@@ -13,11 +13,12 @@ import subprocess
 import sys
 import zipfile
 
-from download import ARCHIVE, LOCAL, RELEASE, fetch
+from download import LOCAL, RELEASE, fetch
+from models import MODELS
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "qwen3" if "qwen3" in sys.argv[1:] else "lfm3"
-OUT = ROOT / "build" if MODEL == "lfm3" else ROOT / "build" / MODEL
+OUT = MODELS[MODEL].build
 WORK, XRT = OUT / "npu", LOCAL / "xrt_sdk/xrt"
 XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_sdk.zip",
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
@@ -143,11 +144,12 @@ def built():
 
 
 def archive():
-    with zipfile.ZipFile(OUT / ARCHIVE, "w", zipfile.ZIP_DEFLATED) as z:
+    out = OUT / MODELS[MODEL].prebuilt[0]
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for path in [*built(), ROOT / "LICENSE", ROOT / "NOTICE"]:
             z.write(path, path.name)
         z.write(XRT / "license/LICENSE", "LICENSE-XRT")
-    print(ARCHIVE, hashlib.sha256((OUT / ARCHIVE).read_bytes()).hexdigest())
+    print(out.name, hashlib.sha256(out.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
@@ -156,5 +158,5 @@ if __name__ == "__main__":
     xrt()
     for part in parts:
         {"npu": npu, "engine": engine, "archive": archive}[part]()
-    RELEASE.unlink(missing_ok=True)  # download.py keeps files that were built here
+    (OUT / RELEASE).unlink(missing_ok=True)  # download.py keeps files that were built here
     print("built:", *(p.name for p in built()))

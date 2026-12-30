@@ -106,13 +106,13 @@ class Engine:
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
     def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True, draft_model=None, build=ROOT / "build"):
-        """build: the folder with the files that build.py wrote for this model"""
+        """build: the folder with the NPU kernels and engine.dll of this model"""
         try:
             d = self.dll = c.CDLL(str(Path(build) / "engine.dll"))
         except OSError as e:
             raise RuntimeError("cannot load engine.dll. It needs the NPU driver and the Microsoft Visual C++ Redistributable (x64)") from e
         if not hasattr(d, "lfm3_architecture"):
-            raise RuntimeError(f"the files in {build} belong to another version: python build.py")
+            raise RuntimeError(f"the files in {build} belong to another version: python download.py, or build.py if you built them yourself")
         d.lfm3_error.restype = d.lfm3_architecture.restype = c.c_char_p
         d.lfm3_open.restype = c.c_void_p
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]

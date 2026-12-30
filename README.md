@@ -99,12 +99,10 @@ To use speculative decoding, also download the draft model [LFM3-1.7B-DFlash2](h
 .venv\Scripts\python download.py --draft
 ```
 
-For Qwen3-1.7B, download the weights and the tokenizer (1.1 GB) and build the NPU kernels as described in [Build from source](#build-from-source):
+For Qwen3-1.7B, download its weights, tokenizer and prebuilt files (1.1 GB):
 
 ```powershell
 .venv\Scripts\python download.py qwen3
-.venv\Scripts\python -m pip install -r requirements-build.txt
-.venv\Scripts\python build.py qwen3
 ```
 
 ## Usage
