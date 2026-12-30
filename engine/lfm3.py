@@ -16,12 +16,18 @@ def token_ids(tokens, vocabulary):
     return np.ascontiguousarray(ids, np.int32)
 
 
+# What guesses cost, as a number of single tokens. n: the tokens in the context
+SECOND = {"lfm3": lambda n: 0.02 + 6e-5 * n, "qwen3": lambda n: 0.06}  # a second token in step()
+FOLLOW = {"lfm3": lambda n, count: 1.75 + 0.012 * count + n * (2e-4 + 7e-6 * count),  # follow() with `count` guesses
+          "qwen3": lambda n, count: 1.65 + 0.01 * count + n * (2e-4 + 3e-5 * count)}
+
+
 class Drafts:
     """Guesses the next token: the one that came the last time after the same 3, 2 or 1 tokens."""
     LONGEST, LIMIT = 3, 500_000  # tokens to compare, entries
 
-    def __init__(self):
-        self.after = {}
+    def __init__(self, architecture="lfm3"):
+        self.after, self.cost = {}, SECOND[architecture]
         self.rate = [0, 0.2, 0.4, 0.55]  # how often the guesses were right lately, by the number of equal tokens
         self.last = None
 
@@ -39,8 +45,7 @@ class Drafts:
             token = self.after.get(tuple(tokens[-n:]))
             if token is not None:
                 self.last = n, token
-                # A second token takes longer in a long context.
-                return token if self.rate[n] > 0.02 + 6e-5 * len(tokens) else None
+                return token if self.rate[n] > self.cost(len(tokens)) else None
         return None
 
     def check(self, token):
@@ -56,7 +61,8 @@ class Copies:
     when the answer repeats a part of it."""
     SHORTEST, LONGEST, MOST = 4, 24, 31  # equal tokens, guesses
 
-    def __init__(self):
+    def __init__(self, architecture="lfm3"):
+        self.cost = FOLLOW[architecture]
         self.places, self.known = {}, []
         self.right = [2.0, 4.0, 10.0]  # how many guesses were right lately, behind 4, 6 and 10 equal tokens
         self.kind = self.count = 0  # of the last draft
@@ -80,8 +86,7 @@ class Copies:
             return []
         self.kind = kind = (size >= 6) + (size >= 10)
         count = min(int(2 + 2 * self.right[kind]), self.MOST)
-        # follow() has to be faster than this many single tokens. Its time grows with the guesses and with the context.
-        if self.right[kind] + 1 < 1.75 + 0.012 * count + len(tokens) * (2e-4 + 7e-6 * count):
+        if self.right[kind] + 1 < self.cost(len(tokens), count):
             self.right[kind] += 0.05
             return []
         guesses = tokens[best:best + min(most, count)]
@@ -106,9 +111,9 @@ class Engine:
             d = self.dll = c.CDLL(str(Path(build) / "engine.dll"))
         except OSError as e:
             raise RuntimeError("cannot load engine.dll. It needs the NPU driver and the Microsoft Visual C++ Redistributable (x64)") from e
-        if not hasattr(d, "lfm3_vocabulary"):
+        if not hasattr(d, "lfm3_architecture"):
             raise RuntimeError(f"the files in {build} belong to another version: python build.py")
-        d.lfm3_error.restype = c.c_char_p
+        d.lfm3_error.restype = d.lfm3_architecture.restype = c.c_char_p
         d.lfm3_open.restype = c.c_void_p
         d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
         d.lfm3_open_draft.restype = c.c_void_p
@@ -117,7 +122,7 @@ class Engine:
         d.lfm3_step.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_prompt.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
         d.lfm3_last.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
-        d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_void_p]
+        d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_float, c.c_void_p]
         d.lfm3_follow_tree.argtypes = d.lfm3_follow.argtypes[:2] + [c.c_void_p] + d.lfm3_follow.argtypes[2:]
         d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_reset.argtypes = d.lfm3_close.argtypes = d.lfm3_back.argtypes = [c.c_void_p]
@@ -126,10 +131,10 @@ class Engine:
         self.draft_model = draft_model and str(draft_model).encode()
         self.recovered, self.failure = 0, None  # how often the NPU had to be opened again, and why the last time
         self._open()
-        self.vocabulary = d.lfm3_vocabulary()
+        self.architecture, self.vocabulary = d.lfm3_architecture().decode(), d.lfm3_vocabulary()
         self.logits = np.empty(self.vocabulary, np.float32)
         self.states = np.empty(d.lfm3_saved_floats(), np.float32)
-        self.context, self.drafts = context, Drafts() if drafts else None
+        self.context, self.drafts = context, Drafts(self.architecture) if drafts else None
         self.steps = self.accepted = 0  # runs of step(), and how often it had the logits already
         self.reset()
 
@@ -152,6 +157,7 @@ class Engine:
     def reset(self):
         self.dll.lfm3_reset(self.handle)
         self.tokens, self.saved, self.reused = [], 0, 0  # what the context holds, the position of `states`, see read()
+        self.rough = 0  # the tokens before this position were read by the program for prompts of more than 64 tokens
         self.draft, self.learned = None, 0  # the guess that the NPU has computed, how many of `tokens` the guesses know
         if self.drafts:
             self.drafts.last = None
@@ -188,17 +194,20 @@ class Engine:
         """Make `tokens` the whole context and return the logits of the last one.
 
         A beginning that the context already holds is not read again. If the context continues differently,
-        it goes back to the end of the previous read(), or to the start."""
+        it goes back: a model without convolutions to any position, others to the end of the previous read() or to the start."""
         tokens = token_ids(tokens, self.vocabulary).tolist()
         self._drop()
         same = 0
         while same < min(len(self.tokens), len(tokens) - 1) and self.tokens[same] == tokens[same]:
             same += 1
         if same < len(self.tokens):
-            if 0 < self.saved <= same:
-                self._run(lambda: self.dll.lfm3_restore(self.handle, self.saved, self.states.ctypes.data), self.tokens)
-                del self.tokens[self.saved:]
-                self.learned = min(self.learned, self.saved)
+            back = self.saved if len(self.states) else same
+            if not len(self.states) and same < self.rough:  # as in prompt(), the last 32 tokens need the program for up to 64 tokens
+                back = min(same, max(len(tokens) - 32, 0))
+            if 0 < back <= same:
+                self._run(lambda: self.dll.lfm3_restore(self.handle, back, self.states.ctypes.data), self.tokens)
+                del self.tokens[back:]
+                self.learned, self.rough = min(self.learned, back), min(self.rough, back)
                 if self.drafts:
                     self.drafts.last = None
             else:
@@ -221,6 +230,8 @@ class Engine:
         ids = ids[:-len(last)]
         self._run(lambda: self.dll.lfm3_prompt(self.handle, ids.ctypes.data, len(ids)), self.tokens)
         self.tokens += ids.tolist()
+        if len(ids) > 64:
+            self.rough = len(self.tokens)
         if len(last) == 1 and not self.draft_model:
             return self.step(last[0])
         self._run(lambda: self.dll.lfm3_last(self.handle, last.ctypes.data, len(last), self.logits.ctypes.data), self.tokens)
@@ -255,7 +266,7 @@ class Engine:
         self.draft = draft
         return self.logits if want_logits else None
 
-    def follow(self, token, guesses, seen=(), banned=(), temperature=0.0, top_k=50, penalty=1.0, rng=None, parents=None):
+    def follow(self, token, guesses, seen=(), banned=(), temperature=0.0, top_k=50, penalty=1.0, rng=None, parents=None, top_p=1.0):
         """Append `token` and the guesses that turn out right. Returns the tokens behind `token`: the right guesses and one more, which is
         not in the context yet. At most 31 guesses.
 
@@ -268,7 +279,7 @@ class Engine:
         self._drop()
         if self.drafts:
             self.drafts.check(int(token))
-        rest = seen.ctypes.data, len(seen), banned.ctypes.data, len(banned), top_k, temperature, penalty, numbers.ctypes.data
+        rest = seen.ctypes.data, len(seen), banned.ctypes.data, len(banned), top_k, temperature, penalty, top_p, numbers.ctypes.data
         if parents is None:
             right = self._run(lambda: self.dll.lfm3_follow(self.handle, ids.ctypes.data, len(ids), out.ctypes.data, *rest), self.tokens)
         else:

@@ -434,13 +434,15 @@ class Npu {
     collect(running_, running_shape_);
   }
 
-  ~Npu() {
+  // Wait for all runs, also after an error.
+  void settle() {
     for (auto* run : {&before_, &running_})
       try {
         if (*run) run->wait(std::chrono::milliseconds(2000));
       } catch (...) {
       }
   }
+  ~Npu() { settle(); }
 
  private:
   static constexpr int kMark = 0x7fdeadbe;  // a NaN that no result contains
@@ -553,7 +555,7 @@ void rotate(float* v, const float* cos, const float* sin) {
 
 class Model {
  public:
-  Model(const std::string& path, const std::string& kernels, int context, int threads, const std::string& draft = "") : context_(context), span_((context + 7) / 8 * 8), file_(path), device_(0),
+  Model(const std::string& path, const std::string& kernels, int context, int threads, const std::string& draft = "") : context_(context), span_((std::max(context, kTestTokens + kSets) + 7) / 8 * 8), file_(path), device_(0),
         npu_(device_, kernels, kOneRun ? "decode.xclbin" : "lfm3.xclbin", kFirst, kMiddleShifted), prompt_npu_(device_, kernels, "prompt.xclbin", kPromptFirst, kDraftJoin, kHeadRuns) {
     omp_set_num_threads(threads);
     // Without this, Windows moves the threads of a process in the background to the slower cores.
@@ -668,7 +670,7 @@ class Model {
     require(count >= 1 && count <= kSets, "one or two tokens");
     require(position_ + count <= context_, "context is full");
     for (int s = 0; s < count; s++) require(tokens[s] >= 0 && tokens[s] < kVocab, "token out of range");
-    if (kOneRun) return void(step_at_once(tokens, count, logits));
+    if (kOneRun) return alone([&] { step_at_once(tokens, count, logits); });
     const double begin = now();
     second_ = nullptr;
     const Block* second = nullptr;
@@ -715,9 +717,17 @@ class Model {
     second_ = second;
     times[0] += now() - begin;
   }
+  // Decoding in one run and the program for long prompts use the same keys and values. After an error, a run may still read them.
+  template <class F> void alone(F f) {
+    require(!failed_, "an NPU run failed before: open the engine again");
+    failed_ = true;
+    f();
+    failed_ = false;
+  }
   // step() if decoding is one run
   const Block* step_at_once(const int* tokens, int count, float* logits) {
     const double begin = now();
+    const Block* second = nullptr;
     second_ = nullptr;
     alignas(64) float h[kSets][kDim], x[kDim];
     Angles angles[kSets];
@@ -747,7 +757,8 @@ class Model {
     const double start = now();
     const Block* results = npu_.execute<Block>(shape, decode_[shape], count, false);
     const double end = now();
-    double error[kSets * kLayers];
+    double error[kSets * kLayers], sampled[2];
+    const int sample = checks.next() % (kLayers * kKv);          // the attention of a layer and a kv head is compared with the one of the host
     // The products in front of the attention of every layer. The keys and values of the next tokens come from them.
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < count * kLayers; i++) {
@@ -759,8 +770,10 @@ class Model {
       rms_norm(l > 0 ? before : h[s], layers_[l].norm.data(), kDim, n);
       error[i] = layers_[l].in_sums.error(RowSums::kAll, n, [&](size_t r) { return _mm256_loadu_ps(y + r * 8); });
       remember(layers_[l], y, position_ + s, angles[s]);
+      if (s == 0 && l == sample / kKv) compare_attention(blocks, l, sample % kKv, y, l > 0 ? before : h[0], angles, sampled);
     }
     for (int i = 0; i < count * kLayers; i++) checks.note(Checks::kSingle, error[i]);
+    checks.note(Checks::kSingleAttended, sampled[0]), checks.note(Checks::kSingleOutput, sampled[1]);
     for (int s = 0; logits && s < count; s++) {
       const Run& last = runs_[kRuns - 1];
       const Block *blocks = results + size_t(s) * shapes[shape].results * kCores, *head = blocks + last.parts.back().first_round * kCores;
@@ -773,7 +786,7 @@ class Model {
         else read_rows(head + row / kRows, rows, logits + row);
       }
       if (s > 0) {
-        second_ = head;
+        second = head;
         continue;
       }
       check_logits(h[0], logits);
@@ -781,8 +794,31 @@ class Model {
     }
     npu_.finish();
     position_ += count;
+    second_ = second;
     times[0] += now() - begin, times[1] += end - start, times[2] += start - begin;
     return results;
+  }
+  // The attention of a kv head for the first token of a step, and the product behind the attention of all heads.
+  // y: queries to values, before: the residual in front of the layer. error: relative to the size of the attention, and as in RowSums
+  void compare_attention(const Block* blocks, int l, int kv, const float* y, const float* before, const Angles* angles, double* error) const {
+    constexpr int kQueries = kHeads / kKv, kPart = kDim / kKv;
+    const Part& part = runs_[l].parts.back();
+    const Block* from = blocks + (part.blocks_at + part.stage.blocks) * kCores;
+    alignas(64) float x[kDim], want[kDim], behind[kDim];
+    flush(from, kAttentionRounds * kCores * sizeof(Block));
+    _mm_mfence();
+    for (int h = 0; h < kHeads; h++)
+      for (int i = 0; i < kHead / 32; i++) {                     // each one of two cores has a part of the sum over the tokens
+        const Block* b = from + (h % kQueries * (kHead / 32) + i) * kCores + h / kQueries * 2;
+        for (int j = 0; j < 32; j++) x[h * kHead + i * 32 + j] = (b[0].wide[j] + b[1].wide[j]) / (b[0].sum + b[1].sum);
+      }
+    attend(layers_[l], y, position_, 1, kv, angles, want);
+    double wrong = 0, size = 0, all = 0;
+    for (int i = kv * kPart; i < (kv + 1) * kPart; i++) wrong += (double(x[i]) - want[i]) * (double(x[i]) - want[i]), size += double(want[i]) * want[i];
+    for (int i = 0; i < kDim; i++) all += double(x[i]) * x[i] / kKv;
+    error[0] = std::sqrt(wrong / (std::max(size, all) + 1e-9));
+    read_rows(blocks + runs_[l + 1].parts[0].blocks_at * kCores, kDim, behind);
+    error[1] = layers_[l].out_sums.error(RowSums::kAll, x, [&](size_t r) { return _mm256_sub_ps(_mm256_loadu_ps(behind + r * 8), _mm256_loadu_ps(before + r * 8)); });
   }
   // The logits of the second token of the last step. They are still in the results of the NPU.
   void second(float* logits) {
@@ -803,7 +839,7 @@ class Model {
     require(count >= 0 && count <= context_ - position_, "context is full");
     for (int i = 0; i < count; i++) require(tokens[i] >= 0 && tokens[i] < kVocab, "token out of range");
     second_ = nullptr;
-    if (count > 2 * kTokens) chunks(tokens, count);
+    if (count > 2 * kTokens) alone([&] { chunks(tokens, count); });
     else batches(tokens, count);
     prompt_npu_.finish();
   }
@@ -812,7 +848,7 @@ class Model {
   struct Sampling {
     const int *seen, *banned;                                // tokens in the text so far; tokens that must not come
     int seen_count, banned_count, top_k;
-    float temperature, penalty;
+    float temperature, penalty, top_p;
     const double* numbers;                                   // from 0 to 1, one for each token
   };
   // Append tokens[0] and the guesses behind it that are right. out[i]: the token drawn behind token i, as if the ones before it had been
@@ -823,7 +859,7 @@ class Model {
     require(count >= 1 && count <= (parents ? kCoreTokens : kTokens), "too many tokens");
     for (int i = 1; parents && i < count; i++) require(parents[i] >= 0 && parents[i] < i, "a guess has to come behind its parent");
     require(position_ + count <= context_, "context is full");
-    require(how.temperature >= 0 && how.penalty >= 1 && how.top_k >= 1 && how.top_k + how.banned_count <= 1024, "unexpected sampling parameters");
+    require(how.temperature >= 0 && how.penalty >= 1 && how.top_p > 0 && how.top_k >= 1 && how.top_k + how.banned_count <= 1024, "unexpected sampling parameters");
     for (const auto& [list, n] : {std::pair{tokens, count}, {how.seen, how.seen_count}, {how.banned, how.banned_count}})
       for (int i = 0; i < n; i++) require(list[i] >= 0 && list[i] < kVocab, "token out of range");
     const double begin = now();
@@ -1657,6 +1693,12 @@ class Model {
     list.resize(std::min<size_t>(list.size(), how.top_k));
     double sum = 0;
     for (const auto& c : list) sum += std::exp((double(c.first) - list[0].first) / how.temperature);
+    if (how.top_p < 1) {                                     // only the most likely tokens that reach top_p together
+      size_t kept = 0;
+      double part = 0;
+      while (kept < list.size() && part < how.top_p * sum) part += std::exp((double(list[kept++].first) - list[0].first) / how.temperature);
+      list.resize(kept), sum = part;
+    }
     double left = how.numbers[tree ? tree->depth[t] : t] * sum;
     for (const auto& c : list)
       if ((left -= std::exp((double(c.first) - list[0].first) / how.temperature)) < 0) return c.second;
@@ -1935,7 +1977,7 @@ class Model {
   // Give the residual of token 1 to the first run that computes whole layers. Compare it and the output head with float32 on the CPU.
   // Decoding in one run: two tokens behind 96 others. Every part of some layers against the host, from the residual that the NPU returned.
   template <class P, class N, class F, class C> const Block* test_layers(P product, N normal, F feed_forward, C compare) {
-    constexpr int kCount = 96;
+    constexpr int kCount = kTestTokens;
     int tokens[kCount + kSets];
     for (int i = 0; i < kCount + kSets; i++) tokens[i] = 1000 + i * 997;
     std::vector<float> logits(kVocab);
@@ -2042,14 +2084,14 @@ class Model {
     };
     // The same token twice. The second one sees the convolution states of the first one.
     for (int s = 0; s < kSets && !kOneRun; s++) send(tested, s, h.data(), x.data(), static_cast<int>(tested.parts.size()));
-    const Block* blocks = kOneRun ? nullptr : npu_.execute<Block>(tested.shape, tested.run);
+    const Block* blocks = kOneRun ? nullptr : npu_.execute<Block>(tested.shape, tested.run);  // test_layers() does it for one run
     std::vector<float> states[kLayers];
-    for (int s = 0; s < (kOneRun ? 1 : kSets); s++, blocks += shapes[tested.shape].results * kCores) {
+    for (int s = 0; s < (kOneRun ? 1 : kSets); s++) {
       h = token;
       x = normal(h, layers_[0].norm);
       for (const Part& p : tested.parts) {
         const Layer& l = layers_[p.layer];
-        const Block* tail = blocks + p.blocks_at * kCores;
+        const Block* tail = kOneRun ? nullptr : blocks + p.blocks_at * kCores;
         got.resize(kDim);
         if (p.stage.op == kShortConv) {
           y = product(l.in, x);
@@ -2086,6 +2128,7 @@ class Model {
           compare_prompt(h, 0);
         }
       }
+      if (!kOneRun) blocks += shapes[tested.shape].results * kCores;
     }
     // The head uses the residual that the NPU returned.
     Run& last = runs_[kRuns - 1];
@@ -2115,7 +2158,7 @@ class Model {
       compare(kTestHead, have.data(), want.data(), have.size());
     }
     // The long way through all layers against the short one: the values of the last attention layer. The two ways round differently.
-    constexpr int kCount = 96;
+    constexpr int kCount = kTestTokens;
     int tokens[kCount];
     for (int i = 0; i < kCount; i++) tokens[i] = 1000 + i * 997;
     const Layer& deepest = layers_[attends(kLayers - 1) ? kLayers - 1 : kLayers - 2];
@@ -2131,7 +2174,9 @@ class Model {
   }
 
 #include "draft.h"
-  int context_, span_, position_ = 0;  // span_: positions in the keys and values of a head, a multiple of 8
+  static constexpr int kTestTokens = 96;  // see self_test()
+  int context_, span_, position_ = 0;  // span_: positions in the keys and values of a head, a multiple of 8, enough for self_test()
+  bool failed_ = false;  // see alone()
   const Block* second_ = nullptr;  // the output layer of the second token of the last step
   float second_h_[kDim];
   std::vector<int> chosen_;  // see refine()
@@ -2157,6 +2202,10 @@ class Model {
   std::vector<float> chunk_states_[kLayers];
   RowSums head_sums_, guess_sums_;
   std::unique_ptr<Prefill> prefill_;
+  struct Settle {
+    Npu &one, &two;
+    ~Settle() { one.settle(), two.settle(); }
+  } settle_{npu_, prompt_npu_};  // the last member: the runs end before their buffers go
 };
 
 thread_local std::string error;
@@ -2172,6 +2221,7 @@ API void* lfm3_open(const char* model, const char* kernels, int context, int thr
 }
 API void lfm3_close(void* m) { delete static_cast<Model*>(m); }
 API void lfm3_reset(void* m) { static_cast<Model*>(m)->reset(); }
+API const char* lfm3_architecture() { return kArchitecture; }
 API int lfm3_vocabulary() { return kVocab; }
 API int lfm3_saved_floats() { return Model::kSavedFloats; }
 API void lfm3_save(void* m, float* states) { static_cast<Model*>(m)->save(states); }
@@ -2191,7 +2241,7 @@ API int lfm3_prompt(void* m, const int* tokens, int count) {
   return guard([&] { static_cast<Model*>(m)->prompt(tokens, count); return 0; }, -1);
 }
 API int lfm3_last(void* m, const int* tokens, int count, float* logits) {
-  return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, nullptr, {nullptr, nullptr, 0, 0, 1, 0, 1, nullptr}, logits); }, -1);
+  return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, nullptr, {nullptr, nullptr, 0, 0, 1, 0, 1, 1, nullptr}, logits); }, -1);
 }
 API void* lfm3_open_draft(const char* path, const char* kernels, int context, int threads, const char* draft) {
   return guard([&]() -> void* { return new Model(path, kernels, context, threads, draft); }, nullptr);
@@ -2200,14 +2250,14 @@ API int lfm3_draft(void* m, int token, int most, int* tokens, int* parents, cons
   return guard([&] { return static_cast<Model*>(m)->draft(token, most, tokens, parents, {banned, size_t(banned_count)}); }, -1);
 }
 API int lfm3_follow_tree(void* m, const int* tokens, const int* parents, int count, int* out, const int* seen, int seen_count, const int* banned, int banned_count,
-                         int top_k, float temperature, float penalty, const double* numbers) {
+                         int top_k, float temperature, float penalty, float top_p, const double* numbers) {
   return guard([&] {
-    return static_cast<Model*>(m)->follow(tokens, count, out, {seen, banned, seen_count, banned_count, top_k, temperature, penalty, numbers}, nullptr, parents);
+    return static_cast<Model*>(m)->follow(tokens, count, out, {seen, banned, seen_count, banned_count, top_k, temperature, penalty, top_p, numbers}, nullptr, parents);
   }, -1);
 }
 API int lfm3_follow(void* m, const int* tokens, int count, int* out, const int* seen, int seen_count, const int* banned, int banned_count, int top_k,
-                    float temperature, float penalty, const double* numbers) {
-  return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, out, {seen, banned, seen_count, banned_count, top_k, temperature, penalty, numbers}); }, -1);
+                    float temperature, float penalty, float top_p, const double* numbers) {
+  return guard([&] { return static_cast<Model*>(m)->follow(tokens, count, out, {seen, banned, seen_count, banned_count, top_k, temperature, penalty, top_p, numbers}); }, -1);
 }
 // total, NPU wait, attention on the host. Clears the counters.
 API void lfm3_times(void* m, double* out) {

@@ -93,13 +93,17 @@ class Prefill {
 
   static constexpr size_t kKeyBytes = kKeyPieces * kPieceBytes;    // for 32 positions
   static size_t layer_bytes(int span) { return size_t(span + 255) / 256 * 8 * kKeyBytes; }  // a buffer inside another one starts at a page
-  // The keys and values from `position` on will change.
-  void forget(int position) { packed_ = std::min(packed_, position); }
+  // The keys and values from `position` on will change. 8 values share an exponent, so the NPU needs those before `position` again.
+  void forget(int position) {
+    if (packed_ > position) packed_ = position / 8 * 8;
+  }
   // Prepare those before `position` for the NPU.
   void ready(int position) {
+    require(!failed_, "an NPU run failed before: open the engine again");
     for (; packed_ < position; packed_ = (packed_ / 8 + 1) * 8) {
 #pragma omp parallel for schedule(static)
       for (int i = 0; i < kLayers * kKv; i++) {
+        clear_values(i / kKv, i % kKv, position, (packed_ / 8 + 1) * 8);
         pack_keys(i / kKv, i % kKv, packed_ / 8);
         const uint8_t* at = weights_[i / kKv].key_data + i % kKv * head_bytes_ + packed_ / 32 * kKeyBytes + packed_ / 8 % 4 * kTile;
         for (int d = 0; d < 16 * kKeyPieces; d++) flush(at + d * 4 * kTile, kTile);
@@ -119,9 +123,9 @@ class Prefill {
   template <class E, class A, class R, class T, class K>
   void run(const int* tokens, int count, int position, std::vector<float>* states, E embed, A angles, R remember, T attend, K keep, bool residuals) {
     require(!failed_, "an NPU run failed before: open the engine again");
-    failed_ = true;                                                // until the end: after an error, runs may still use the buffers
     waited = 0;
     if (kOneRun && packed_ < position) ready(position);
+    failed_ = true;                                                // until the end: after an error, runs may still use the buffers
     for (; packed_ < position; packed_ = (packed_ / 8 + 1) * 8) {
 #pragma omp parallel for schedule(static)
       for (int l = 0; l < kLayers; l++)
@@ -307,7 +311,7 @@ class Prefill {
     __m512i top = _mm512_max_epi32(size, _mm512_shuffle_epi32(size, _MM_PERM_BADC));
     top = _mm512_max_epi32(top, _mm512_shuffle_epi32(top, _MM_PERM_CDAB));
     top = _mm512_max_epi32(top, _mm512_shuffle_i32x4(top, top, _MM_SHUFFLE(2, 3, 0, 1)));
-    const __m512i e = _mm512_max_epi32(_mm512_srli_epi32(top, 23), _mm512_set1_epi32(6));
+    const __m512i e = _mm512_max_epi32(_mm512_srli_epi32(top, 23), _mm512_set1_epi32(7));  // so that a step is a normal number
     const __m512 scale = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(_mm512_set1_epi32(260), e), 23));
     const __m512i n = _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v, scale)), _mm512_set1_epi32(127));
     const __m128i q = _mm512_cvtepi32_epi8(n);
@@ -486,9 +490,7 @@ class Prefill {
   template <class R> void prepare_attention(Chunk& s, int l, const uint8_t* rows, uint8_t* in, R remember) {
     Layer& layer = layers_[l];
     const int first = s.position / 8, blocks = (s.count + 7) / 8;
-    // 8 values of successive positions share an exponent: what an earlier text left behind the end would change the rounding.
-    for (int kv = 0; kv < kKv; kv++)
-      for (int t = s.position + s.count; t % 8; t++) std::fill_n(&layer.values[(size_t(kv) * span_ + t) * kHead], kHead, 0.f);
+    for (int kv = 0; kv < kKv; kv++) clear_values(l, kv, s.position + s.count, (s.position + s.count + 7) / 8 * 8);
     const int early = kFirstApart && s.position == 0 ? 2 : 0;      // all queries need the keys of the first two tokens
     if (early) {
       alignas(64) float y[8][kInputs];
@@ -550,6 +552,10 @@ class Prefill {
         _mm256_storeu_ps(y[q * 2] + r * 8, _mm512_castps512_ps256(v)), _mm256_storeu_ps(y[q * 2 + 1] + r * 8, _mm512_extractf32x8_ps(v, 1));
       }
     }
+  }
+  // 8 values of successive positions share an exponent: what an earlier text left behind the end would change the rounding.
+  void clear_values(int l, int kv, int from, int to) {
+    for (int t = from; t < to; t++) std::fill_n(&layers_[l].values[(size_t(kv) * span_ + t) * kHead], kHead, 0.f);
   }
   static __m512 pair_of(const float* a, const float* b) { return _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(a)), _mm256_loadu_ps(b), 1); }
   // Keys and values of 8 positions: k [16 of 8 numbers][4 of 8 keys][8 keys][8], v [16 of 8 numbers][4 of 8 keys][8][8 keys]

@@ -1,5 +1,6 @@
 """Answers with the draft model must be the same as answers that follow() computes one token at a time. Needs: python download.py --draft"""
 import argparse, sys
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -8,10 +9,12 @@ import numpy as np
 from tokenizers import Tokenizer
 import chat
 from lfm3 import Engine
+from models import MODELS
 
 QUESTIONS = ["Write a Python class for a least-recently-used cache with get and put methods.", "日本の四季について、海外の友人に紹介する文章を書いてください。",
              "A shop sells pens for $3 and notebooks for $5. Mia buys 4 pens and 7 notebooks and pays with a $100 bill. How much change does she get?"]
 CONTEXT, LONG, COUNT = 2048, 1700, 200
+model = MODELS["lfm3"]
 tok = Tokenizer.from_file(str(ROOT / "local/tokenizer.json"))
 engine = Engine(context=CONTEXT, drafts=False, draft_model=ROOT / "local/draft.gguf")
 guesses, numbers = engine.guesses, np.random.default_rng(1).random(CONTEXT + 32)
@@ -26,13 +29,13 @@ class Fixed:  # the same random number for the same position
 
 
 def answer(ids, limit, temperature, draft):
-    talk = chat.Chat(engine, tok, argparse.Namespace(temperature=temperature, seed=0))
+    talk = chat.Chat(engine, tok, model, argparse.Namespace(temperature=temperature, no_think=False, seed=0))
     talk.rng = Fixed()
     engine.guesses = guesses if draft else lambda *_: ([], [])
     if not draft:
         talk.copies.draft = lambda *_: []
     before = engine.steps
-    tokens = list(talk.answer(engine.read(ids), ids, limit, chat.THINK in ids and chat.END_THINK not in ids))
+    tokens = list(talk.answer(engine.read(ids), ids, limit, model.think in ids and model.end_think not in ids))
     return tokens, engine.steps - before
 
 
@@ -62,7 +65,7 @@ for temperature in 0, 0.1, 0.7:
 cut = [question(text, False) for text in QUESTIONS]
 compare("second question", start + cut[0], 61, 0.1, tok.encode("<|im_end|>\n", add_special_tokens=False).ids + cut[1])
 text = tok.encode((ROOT / "engine/engine.cpp").read_text(encoding="utf-8"), add_special_tokens=False).ids[:LONG]
-chat.STOP = -1  # write until the context is full
+model = replace(model, stops=())  # write until the context is full
 compare("full context", start + text, CONTEXT - LONG - 1, 0.1)
 if engine.recovered:
     raise SystemExit(f"the NPU had to be opened again: {engine.failure}")

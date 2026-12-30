@@ -12,3 +12,4 @@ The archive with the prebuilt files also contains compiled code from:
   Apache License 2.0 (LICENSE-XRT). https://github.com/Xilinx/XRT
 
 The weights and the tokenizer of LFM3-1.7B and the draft model LFM3-1.7B-DFlash2 are downloaded from Liquid AI. They are available under the LFM Open License v1.0.
+The weights of Qwen3-1.7B are downloaded from Unsloth and the tokenizer from Qwen. They are available under the Apache License 2.0.

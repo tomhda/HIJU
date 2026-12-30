@@ -2,6 +2,8 @@
 
 [Usage](../README.md) · [日本語](ja/how-it-works.md)
 
+This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b) lists the differences with the other model.
+
 ## Division of work
 
 LFM3-1.7B has 24 layers: 13 with a short convolution (kernel size 7) and 11 with attention.
@@ -22,11 +24,13 @@ In decode and in prefill with up to 64 tokens, one NPU run covers everything fro
 | Path | Contents |
 |---|---|
 | [`npu/lfm3.cc`](../npu/lfm3.cc) | AIE2P kernels for decode |
+| [`npu/decode.cc`](../npu/decode.cc) | AIE2P kernels for decode with Qwen3-1.7B |
 | [`npu/prompt.cc`](../npu/prompt.cc) | AIE2P kernels for prefill with up to 64 tokens |
 | [`npu/prefill.cc`](../npu/prefill.cc) | AIE2P kernels for prefill with more than 64 tokens |
 | [`npu/product.py`](../npu/product.py), [`npu/prefill_product.py`](../npu/prefill_product.py), [`npu/prefill_chain.py`](../npu/prefill_chain.py) | Generate the assembly of the prefill matrix products from modulo schedules |
-| [`npu/simd.h`](../npu/simd.h), [`npu/pair.h`](../npu/pair.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
-| [`npu/graph.py`](../npu/graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
+| [`npu/simd.h`](../npu/simd.h), [`npu/pair.h`](../npu/pair.h), [`npu/weights.h`](../npu/weights.h), [`npu/layout.h`](../npu/layout.h) | Operations and data layouts shared by the kernels and the host |
+| [`npu/model.h`](../npu/model.h) | Dimensions of the models |
+| [`npu/graph.py`](../npu/graph.py), [`npu/decode_graph.py`](../npu/decode_graph.py), [`npu/prompt_graph.py`](../npu/prompt_graph.py), [`npu/prefill_graph.py`](../npu/prefill_graph.py) | Core placement, data movement and instruction streams (mlir-aie) |
 | [`engine/engine.cpp`](../engine/engine.cpp) | GGUF loader, weight layout, XRT runs, attention |
 | [`engine/prefill.h`](../engine/prefill.h) | Host side of the prefill with more than 64 tokens |
 | [`engine/draft.h`](../engine/draft.h) | Host side of the draft model |
@@ -50,7 +54,7 @@ Decode uses 32 cores: two sets of 16 cores compute one token each, for two conse
 
 The prediction looks for the last 3 tokens, then for the last 2 and the last one, in the tokens seen so far, and takes the token that followed the most recent match. The search covers the prompt, the generated tokens and earlier contexts. If recent predictions were right too rarely to save time, the engine computes a single token.
 
-The logits are bitwise identical to those of single tokens. [`check_two.py`](../check_two.py) verifies this.
+With LFM3-1.7B, the logits are bitwise identical to those of single tokens. [`check_two.py`](../check_two.py) verifies this.
 
 ### Repeated text
 
@@ -114,13 +118,55 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 - Weights are stored in blocks of 32 rows × 256 columns (4,608 bytes) with 4-bit values and bfloat16 scales. The load instructions of the core expand the values to 8 bits. This layout takes 816 MB in addition to the decode weights.
 - Two batches of 32 tokens are processed concurrently, one NPU run apart. While the NPU computes one batch, the CPU computes the attention of the other. The results are bit-identical to processing one batch at a time.
 
+## Qwen3-1.7B
+
+`build.py` compiles the kernels and `engine.dll` for one of the two models. Qwen3-1.7B has 28 layers, all with attention over the whole context. The two prefill programs, the predictions from the context and the output layer are those described above. A forward pass takes 28 runs in prefill with up to 64 tokens.
+
+### Decode in a single run
+
+With attention on the CPU, every layer would need its own NPU run. HIJU therefore also computes the attention of decode on the NPU, and one run covers all 28 layers and the output layer.
+
+- Each of the 16 streams alternates between the weights of a layer and its keys and values. The instruction stream repeats the same transfers for all layers and advances the addresses. The weights are in one buffer of 895 MB.
+- In each set of 16 cores, two cores share one of the 8 key and value heads. Each reads every other block of 32 positions and computes both query heads for them.
+- The KV cache is the one that the prefill program reads. A block of 32 positions takes 13,824 bytes. The host converts new keys and values to this format after each run, and updates the length of the transfers in the instruction stream every 128 tokens.
+- The cores compute the RMSNorm of the queries and keys, RoPE and softmax. For the current tokens and the first token of the context, they use float32 keys and values.
+- The addresses in the instruction stream limit the context to 9,472 tokens.
+
+### Precision of the attention
+
+In many heads of Qwen3-1.7B, most of the attention goes to the first token.
+
+- The engine subtracts the key of the second token from all keys, which does not change the attention weights but makes the values smaller. In prefill with more than 64 tokens, the CPU computes the contribution of the first token.
+- In decode, a key is the sum of two bfp16 values. With a single one, the relative L2 error of the attention with its output projection was 0.014 instead of 0.004.
+
+### Q4_1 weights
+
+The GGUF file stores `ffn_down` of the first three layers as Q4_1, whose values have an offset for every 32 columns. The engine computes the product of the offsets from the sums of 32 inputs, as 512 additional columns with the format of the Q4_0 weights.
+
+### Differences in the results
+
+The logits of two tokens computed at once differ from those of single tokens by rounding. The keys and values of the first of the two tokens are float32 values in the same run, but rounded to bfp16 in later runs.
+
+### Verification during decode
+
+As described in [Error detection](#error-detection), the engine verifies the input projections of all layers and the output layer in every run. For Qwen3-1.7B, it also compares one layer with the CPU in every run. The layer and the key and value head change from run to run.
+
+| Results | Verified part | Largest error in normal operation | Limit |
+|---|---|---:|---:|
+| Attention | The two query heads of one key and value head, computed on the CPU | 0.030 | 0.1 |
+| Output projection of the attention | All rows | 0.009 | 0.03 |
+
+The largest values come from 21,168 comparisons with contexts of up to 3,500 tokens. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the same run when all layers were affected, and after 28 and 38 runs when only one layer was affected. The comparison takes 0.05 ms per token with 100 tokens in the context and 0.25 ms with 3,500. The feed-forward block is verified when the model is loaded and in prefill with more than 64 tokens, but not in decode.
+
 ## Context reuse
 
 `Engine.read()` compares its argument with the tokens in the context and processes only the tokens after the common prefix. If the context continues differently, the engine returns to the end of the previous `read()`.
 
 The KV cache needs no copy for this, because entries before the restored position stay valid. A short convolution depends on the previous 6 tokens. `read()` therefore saves the convolution states of the 13 layers (0.7 MB) and writes them back when it returns.
 
-The chat template of LFM3 removes the reasoning from earlier answers. With reasoning enabled, the engine processes the previous answer again without it.
+Qwen3-1.7B has no convolution, so `read()` returns to the end of the common prefix.
+
+The chat template of both models removes the reasoning from earlier answers. With reasoning enabled, the engine processes the previous answer again without it.
 
 ## Error detection
 
@@ -155,6 +201,8 @@ When it loads a model, the engine compares every stage of the first NPU run and 
 
 ## Accuracy
 
+### LFM3-1.7B
+
 [`check_model.py`](../check_model.py) compares the logits with the LFM3 layers of transformers, computed in float32 with the weights of the same GGUF file. It uses four prompts of 19 to 442 tokens with 232 tokens generated greedily after them, and a context of 4,000 tokens with 40 generated tokens.
 
 | Processing | Positions | Same argmax | Relative L2 error of the 50 largest logits | Relative L2 error of all logits |
@@ -172,7 +220,22 @@ Prefill with more than 64 tokens is less accurate than with up to 64 tokens, bec
 
 The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 10 differences with decode only are in the 442-token prompt. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
 
-### Benchmarks
+### Qwen3-1.7B
+
+`check_model.py qwen3` runs the same comparison with the Qwen3 layers of transformers and four prompts of 19 to 621 tokens.
+
+| Processing | Positions | Same argmax | Relative L2 error of the 50 largest logits | Relative L2 error of all logits |
+|---|---|---:|---:|---:|
+| Decode only | 232 generated tokens | 232 / 232 | | |
+| Decode only | All 921 positions | 918 / 921 | | 0.24–0.40 (every 8th position) |
+| `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–29 tokens | 195 / 195 | 0.0045–0.0060 | 0.23 |
+| Prefill, then decode | 41 positions from the end of the prompt with 621 tokens | 41 / 41 | 0.026 | 0.24 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 79 / 80 | 0.014 | 0.27 |
+
+At the four positions with a different argmax, the reference logits of the two tokens differ by at most 0.052. The largest error of the 50 largest logits is 0.052 with the 621-token prompt and 0.12 in the context of 4,000 tokens.
+
+### Benchmarks with LFM3-1.7B
 
 The table compares the number of correct answers with the original model without quantization: the BF16 weights of LFM3-1.7B, computed by transformers in float32. Greedy decoding, no repetition penalty, reasoning disabled.
 

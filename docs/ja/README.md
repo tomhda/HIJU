@@ -1,10 +1,12 @@
 # HIJU
 
-AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
+AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)と[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
 
 [English](../../README.md) · [仕組み](how-it-works.md)
 
 ## 性能
+
+### LFM3-1.7B
 
 Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電源モードは Performance。FastFlowLM を除くすべての構成で同じ Q4_0 形式の GGUF ファイルを使用した。
 
@@ -40,12 +42,26 @@ Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電�
 - HIJU では [`--draft`](#使い方) で DFlash2 を使った投機的デコードを有効にできる。平均 CPU 負荷は HIJU 単体で 0.8 コア、DFlash2 併用時で 1.4 コア、Artlite で 0.1 コアだった。
 - FastFlowLM は `lfm3:1.7b`、DSpark 併用時は `lfm3-dspark:1.7b` を使用した。時間は API の応答に含まれる値から算出した。
 
+### Qwen3-1.7B
+
+同じ PC で測定した。NPU の電源モードは Default。
+
+| プロンプト | 入力処理 | 生成（200 トークン） | 合計 |
+|---|---:|---:|---:|
+| 23〜33 トークンの質問 | 37 ms | 73 tok/s | 2.77 秒 |
+| 128 トークンの文書 | 70 ms | 73 tok/s | 2.78 秒 |
+| 512 トークンの文書 | 114 ms | 71 tok/s | 2.92 秒 |
+| 1,024 トークンの文書 | 188 ms | 68 tok/s | 3.11 秒 |
+| 3,000 トークンの文書 | 611 ms | 56 tok/s | 4.16 秒 |
+
+各入力長で英語と日本語のプロンプトを 1 回ずつ実行した平均。貪欲法を使い、思考モードとトークンの予測を無効にした。生成中の平均 CPU 負荷は 0.2〜0.3 コアだった。
+
 [入力長・タスク別の性能と CPU 負荷](how-it-works.md#性能) · [transformers との精度の比較](how-it-works.md#精度)
 
 ## 必要な環境
 
 - XDNA 2 の NPU を搭載した Windows 11 の PC。Ryzen AI 7 PRO 350、メモリ 32 GB、NPU ドライバー 32.0.20102.4480 で検証している。
-- 約 4.5 GB の空きメモリ（コンテキスト長が既定の 4,096 トークンの場合）。`--draft` を使う場合はさらに 0.6 GB。
+- 空きメモリ（コンテキスト長が既定の 4,096 トークンの場合）。LFM3-1.7B は約 4.5 GB、Qwen3-1.7B は約 5.5 GB。`--draft` を使う場合はさらに 0.6 GB。
 - 64 ビット版の Python 3.12。
 - [Microsoft Visual C++ 再頒布可能パッケージ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist)（x64）。
 
@@ -67,24 +83,33 @@ py -3.12 -m venv .venv
 .venv\Scripts\python download.py --draft
 ```
 
+Qwen3-1.7B を使う場合は、重みとトークナイザー（1.1 GB）を取得し、「[ソースからのビルド](#ソースからのビルド)」の手順で NPU カーネルをビルドする。
+
+```powershell
+.venv\Scripts\python download.py qwen3
+.venv\Scripts\python -m pip install -r requirements-build.txt
+.venv\Scripts\python build.py qwen3
+```
+
 ## 使い方
 
 ```powershell
 .venv\Scripts\python chat.py "空が青いのはなぜですか？"
 ```
 
-質問を付けずに起動すると対話モードになる。
+Qwen3-1.7B は `--model qwen3` を付けて使う。質問を付けずに起動すると対話モードになる。
 
 | 入力・オプション | 動作 |
 |---|---|
 | `/new` | 新しい会話を始める |
 | Ctrl+C | 回答を止める |
 | 空行 | 終了する |
+| `--model` | `lfm3`（既定）または `qwen3` |
 | `--no-think` | 思考モードを無効にする |
-| `--draft` | DFlash2 による投機的デコードを使う。decode が速くなり、メモリが 0.6 GB 増え、CPU 負荷は約 2 倍になる |
-| `--context` | コンテキスト長（既定 4096） |
+| `--draft` | LFM3-1.7B 専用。DFlash2 による投機的デコードを使う。decode が速くなり、メモリが 0.6 GB 増え、CPU 負荷は約 2 倍になる |
+| `--context` | コンテキスト長（既定 4096）。Qwen3-1.7B の上限は 9,472 |
 | `--max-tokens` | 思考を含む 1 回の回答の最大トークン数（既定はコンテキストの上限まで） |
-| `--temperature` | サンプリングの temperature（既定 0.1）。0 で貪欲法になる |
+| `--temperature` | サンプリングの temperature。既定は LFM3-1.7B が 0.1、Qwen3-1.7B が 0.6（`--no-think` では 0.7）。0 で貪欲法になる |
 
 会話がコンテキストに収まらなくなると、古い質問と回答から順に外す。
 
@@ -110,12 +135,16 @@ engine.close()
 
 `read()` はコンテキスト全体を受け取り、エンジンが保持している部分に続くトークンだけを処理する。`step()` は 1 トークンを追加する。
 
+Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とする。モデルごとの特別なトークンとチャットテンプレートは [`models.py`](../../models.py) にある。
+
 ### 精度の検証
 
 ```powershell
 .venv\Scripts\python -m pip install -r requirements-check.txt
 .venv\Scripts\python check_model.py
 ```
+
+Qwen3-1.7B は `check_model.py qwen3` で検証する。
 
 ## ソースからのビルド
 
@@ -126,8 +155,8 @@ engine.close()
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。
+`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に作る。
 
 ## ライセンス
 
-コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。
+コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。

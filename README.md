@@ -1,10 +1,12 @@
 # HIJU
 
-HIJU is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) and loads Q4_0 GGUF files directly.
+HIJU is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) and [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF), and loads Q4_0 GGUF files directly.
 
 [日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md)
 
 ## Performance
+
+### LFM3-1.7B
 
 We ran the benchmarks on a Ryzen AI 7 PRO 350 with integrated Radeon 860M graphics. The NPU ran in Performance mode. All configurations except FastFlowLM used the same Q4_0 GGUF file.
 
@@ -40,12 +42,26 @@ The code task asked the model to rename the Python attribute `last` to `previous
 - [`--draft`](#usage) enables speculative decoding with DFlash2. Average CPU usage was 0.8 cores for HIJU alone, 1.4 with DFlash2 and 0.1 for Artlite.
 - FastFlowLM ran `lfm3:1.7b` or `lfm3-dspark:1.7b` with DSpark. Timings came from the API responses.
 
+### Qwen3-1.7B
+
+These benchmarks ran on the same processor, with the NPU in Default mode.
+
+| Prompt | Prefill | Decode, 200 tokens | Total |
+|---|---:|---:|---:|
+| Question, 23–33 tokens | 37 ms | 73 tok/s | 2.77 s |
+| Document, 128 tokens | 70 ms | 73 tok/s | 2.78 s |
+| Document, 512 tokens | 114 ms | 71 tok/s | 2.92 s |
+| Document, 1,024 tokens | 188 ms | 68 tok/s | 3.11 s |
+| Document, 3,000 tokens | 611 ms | 56 tok/s | 4.16 s |
+
+Each length ran once with an English and once with a Japanese prompt, and the table shows the averages. We used greedy decoding, disabled reasoning and did not predict tokens. Average CPU usage during decode was 0.2 to 0.3 cores.
+
 [Performance by input length and task, including CPU usage](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 
 ## Requirements
 
 - Windows 11 on a processor with an XDNA 2 NPU. Tested on a Ryzen AI 7 PRO 350 with 32 GB of memory and NPU driver 32.0.20102.4480.
-- About 4.5 GB of free memory with the default context of 4,096 tokens, and 0.6 GB more with `--draft`.
+- With the default context of 4,096 tokens, about 4.5 GB of free memory for LFM3-1.7B and 5.5 GB for Qwen3-1.7B. `--draft` needs 0.6 GB more.
 - 64-bit Python 3.12.
 - [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) (x64).
 
@@ -67,24 +83,33 @@ To use speculative decoding, also download the draft model [LFM3-1.7B-DFlash2](h
 .venv\Scripts\python download.py --draft
 ```
 
+For Qwen3-1.7B, download the weights and the tokenizer (1.1 GB) and build the NPU kernels as described in [Build from source](#build-from-source):
+
+```powershell
+.venv\Scripts\python download.py qwen3
+.venv\Scripts\python -m pip install -r requirements-build.txt
+.venv\Scripts\python build.py qwen3
+```
+
 ## Usage
 
 ```powershell
 .venv\Scripts\python chat.py "Why is the sky blue?"
 ```
 
-Without a question, `chat.py` starts an interactive conversation.
+For Qwen3-1.7B, add `--model qwen3`. Without a question, `chat.py` starts an interactive conversation.
 
 | Input or option | Effect |
 |---|---|
 | `/new` | Start a new conversation |
 | Ctrl+C | Stop the answer |
 | Empty line | Exit |
+| `--model` | `lfm3` (default) or `qwen3` |
 | `--no-think` | Disable reasoning |
-| `--draft` | Speculative decoding with DFlash2. Faster decode, 0.6 GB more memory and about twice the CPU load |
-| `--context` | Context length in tokens (default 4096) |
+| `--draft` | LFM3-1.7B only: speculative decoding with DFlash2. Faster decode, 0.6 GB more memory and about twice the CPU load |
+| `--context` | Context length in tokens (default 4096). Up to 9,472 with Qwen3-1.7B |
 | `--max-tokens` | Maximum length of an answer, including the reasoning (default: until the context is full) |
-| `--temperature` | Sampling temperature (default 0.1); 0 selects greedy decoding |
+| `--temperature` | Sampling temperature. Default 0.1 for LFM3-1.7B; for Qwen3-1.7B 0.6, or 0.7 with `--no-think`. 0 selects greedy decoding |
 
 When a conversation no longer fits in the context, the oldest questions and answers are removed.
 
@@ -110,12 +135,16 @@ engine.close()
 
 `read()` takes the whole context and processes only the tokens that follow the part already held by the engine. `step()` appends one token.
 
+For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="build/qwen3")`. [`models.py`](models.py) contains the special tokens and the chat template of each model.
+
 ### Accuracy check
 
 ```powershell
 .venv\Scripts\python -m pip install -r requirements-check.txt
 .venv\Scripts\python check_model.py
 ```
+
+`check_model.py qwen3` checks Qwen3-1.7B.
 
 ## Build from source
 
@@ -126,8 +155,8 @@ The build needs [Build Tools for Visual Studio](https://visualstudio.microsoft.c
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and replaces the files in `build/` in about 50 seconds.
+`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and replaces the files in `build/` in about 50 seconds. `build.py qwen3` writes the files for Qwen3-1.7B to `build/qwen3/`.
 
 ## License
 
-The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE).
+The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer of LFM3-1.7B are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE). [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) and its GGUF file by Unsloth are available under the Apache License 2.0.

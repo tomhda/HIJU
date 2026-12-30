@@ -1,4 +1,4 @@
-"""Chat with LFM3-1.7B on the NPU engine."""
+"""Chat with LFM3-1.7B or Qwen3-1.7B on the NPU engine."""
 import argparse, ctypes, os, signal, sys, time
 from pathlib import Path
 
@@ -7,9 +7,8 @@ sys.path.insert(0, str(ROOT / "engine"))
 import numpy as np
 from tokenizers import Tokenizer
 from lfm3 import Copies, Engine
+from models import MODELS
 
-STOP, THINK, END_THINK = 124900, 124901, 124902
-TOP_K, PENALTY = 50, 1.1
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
 if GRAY:
     os.system("")  # makes the Windows console accept the color codes
@@ -19,7 +18,7 @@ JAPANESE = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x11  # 
 say = lambda english, japanese: print(japanese if JAPANESE else english)
 
 
-def sample(logits, seen, banned, rng, temperature, top_k=TOP_K, penalty=PENALTY):
+def sample(logits, seen, banned, rng, temperature, top_k, penalty, top_p):
     y = logits.copy()
     ids = np.fromiter(seen, int)
     y[ids] = np.where(y[ids] > 0, y[ids] / penalty, y[ids] * penalty)
@@ -28,14 +27,21 @@ def sample(logits, seen, banned, rng, temperature, top_k=TOP_K, penalty=PENALTY)
         return int(y.argmax())
     top = np.argpartition(y, -top_k)[-top_k:]
     p = np.exp((y[top] - y[top].max()) / temperature)
+    if top_p < 1:  # the most likely tokens that reach top_p together
+        order = np.argsort(-p)
+        order = order[:np.searchsorted(np.cumsum(p[order]), top_p * p.sum()) + 1]
+        top, p = top[order], p[order]
     return int(rng.choice(top, p=p / p.sum()))
 
 
 class Chat:
-    def __init__(self, engine, tok, args):
-        self.engine, self.tok, self.args = engine, tok, args
+    def __init__(self, engine, tok, model, args):
+        self.engine, self.tok, self.model, self.args = engine, tok, model, args
+        how = model.direct if args.no_think else model.usual
+        temperature = how.temperature if args.temperature is None else args.temperature
+        self.sampling = dict(temperature=temperature, top_k=how.top_k, penalty=how.penalty, top_p=how.top_p)
         self.rng = np.random.default_rng(args.seed)
-        self.copies = Copies()
+        self.copies = Copies(engine.architecture)
         self.usual = 3.0  # how many guesses of the draft model were right lately
         self.turns = []  # the tokens of each question with its answer
 
@@ -44,39 +50,40 @@ class Chat:
 
     def answer(self, y, ids, limit, thinking):
         """The tokens behind `ids`, at most `limit`, without the end token. y: the logits behind `ids`"""
-        temperature, seen, count = self.args.temperature, set(ids), 0
-        banned = lambda: [THINK] if thinking else [THINK, END_THINK]
-        new = [sample(y, seen, banned(), self.rng, temperature)]
+        model, how, seen, count = self.model, self.sampling, set(ids), 0
+        special = (*model.stops, model.think, model.end_think)
+        banned = lambda: [model.think] if thinking else [model.think, model.end_think]
+        new = [sample(y, seen, banned(), self.rng, **how)]
         while True:
             for token in new:
-                if token == STOP:
+                if token in model.stops:
                     return
                 yield token
                 count += 1
                 seen.add(token)
-                thinking = thinking and token != END_THINK
+                thinking = thinking and token != model.end_think
             if count >= limit:
                 return
             # The context has all tokens but the last one. Text that repeats an earlier part comes many tokens at a time.
             guesses = self.copies.draft(self.engine.tokens + [token], limit - count - 1)
-            special = [i for i, t in enumerate(guesses) if t in (STOP, THINK, END_THINK)]  # the banned tokens change here
-            guesses = guesses[:special[0]] if special else guesses
+            ends = [i for i, t in enumerate(guesses) if t in special]  # the banned tokens change here
+            guesses = guesses[:ends[0]] if ends else guesses
             draft = self.engine.draft_model
             if len(guesses) > 1 and (not draft or self.copies.right[self.copies.kind] >= self.usual):
-                new = self.engine.follow(token, guesses, seen, banned(), temperature, TOP_K, PENALTY, self.rng)
+                new = self.engine.follow(token, guesses, seen, banned(), rng=self.rng, **how)
                 self.copies.check(len(new) - 1)
             elif draft:
-                guesses, parents = self.engine.guesses(token, min(15, limit - count - 1), (STOP, THINK, END_THINK))
-                new = self.engine.follow(token, guesses, seen, banned(), temperature, TOP_K, PENALTY, self.rng, parents)
+                guesses, parents = self.engine.guesses(token, min(15, limit - count - 1), special)
+                new = self.engine.follow(token, guesses, seen, banned(), rng=self.rng, parents=parents, **how)
                 self.usual += (len(new) - 1 - self.usual) / 8
             else:
-                new = [sample(self.engine.step(token), seen, banned(), self.rng, temperature)]
+                new = [sample(self.engine.step(token), seen, banned(), self.rng, **how)]
 
     def ask(self, question):
-        args = self.args
-        start = self.encode("<|startoftext|>")
+        args, model = self.args, self.model
+        start = self.encode(model.start)
         user = self.encode(f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n")
-        think = [THINK, END_THINK] if args.no_think else [THINK]
+        think = self.encode(model.answering if args.no_think else model.thinking)
         free = args.context - len(start + user + think)
         reserve = lambda part: min(args.max_tokens or args.context, args.context // part)  # tokens to keep for the answer
         room = free - reserve(4)
@@ -101,12 +108,12 @@ class Chat:
         print(GRAY if thinking else "", end="")
         for token in self.answer(y, ids, limit, thinking):
             count += 1
-            if token == END_THINK:
+            if token == model.end_think:
                 print(NORMAL, end="\n\n", flush=True)
                 part, shown, thinking = [], "", False
             else:
                 part.append(token)
-                text = self.tok.decode(part, skip_special_tokens=False)
+                text = self.tok.decode(part, skip_special_tokens=False).lstrip("\n")
                 if not text.endswith("\ufffd"):  # wait for the rest of a multi-token character
                     print(text[len(shown):], end="", flush=True)
                     shown = text
@@ -119,7 +126,7 @@ class Chat:
         # Earlier answers stay in the context without their thoughts, as in the chat template of the model.
         if not args.no_think:
             part = [] if thinking else self.encode(self.tok.decode(part, skip_special_tokens=False).strip())
-        self.turns.append(user + [THINK, END_THINK] + part + self.encode("<|im_end|>\n"))
+        self.turns.append(user + self.encode(model.past) + part + self.encode("<|im_end|>\n"))
         print(NORMAL)
         if stopped:
             say("[Stopped]", "[停止しました]")
@@ -133,19 +140,25 @@ class Chat:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("question", nargs="*")
+    p.add_argument("--model", choices=MODELS, default="lfm3")
     p.add_argument("--no-think", action="store_true")
     p.add_argument("--max-tokens", type=int, help="default: until the context is full")
     p.add_argument("--context", type=int, default=4096)
-    p.add_argument("--temperature", type=float, default=0.1)
+    p.add_argument("--temperature", type=float, help="default: 0.1 for LFM3-1.7B, 0.6 for Qwen3-1.7B or 0.7 with --no-think. 0: always the most likely token")
     p.add_argument("--seed", type=int, default=1234)
-    p.add_argument("--draft", action="store_true", help="guess with the draft model DFlash2: faster, needs more memory")
+    p.add_argument("--draft", action="store_true", help="LFM3-1.7B only: guess with the draft model DFlash2. Faster, needs more memory")
     args = p.parse_args()
-    draft = ROOT / "local/draft.gguf" if args.draft else None
-    for name, script in ("local/model.gguf", "download.py"), ("local/tokenizer.json", "download.py"), ("build/engine.dll", "download.py"), ("local/draft.gguf", "download.py --draft"):
-        if not (ROOT / name).is_file() and (draft or name != "local/draft.gguf"):
-            raise SystemExit(f"{name} is missing: python {script}")
-    engine = Engine(context=args.context, drafts=not draft, draft_model=draft)
-    chat = Chat(engine, Tokenizer.from_file(str(ROOT / "local/tokenizer.json")), args)
+    if args.draft and args.model != "lfm3":
+        p.error("--draft is for LFM3-1.7B only")
+    model, draft = MODELS[args.model], ROOT / "local/draft.gguf" if args.draft else None
+    option = "" if args.model == "lfm3" else f" {args.model}"
+    files = [(model.local / "model.gguf", "download.py" + option), (model.local / "tokenizer.json", "download.py" + option),
+             (model.build / "engine.dll", ("download.py" if model.prebuilt else "build.py") + option)]
+    for path, script in files + ([(draft, "download.py --draft")] if draft else []):
+        if not path.is_file():
+            raise SystemExit(f"{path.relative_to(ROOT).as_posix()} is missing: python {script}")
+    engine = Engine(model.local / "model.gguf", context=args.context, drafts=not draft, draft_model=draft, build=model.build)
+    chat = Chat(engine, Tokenizer.from_file(str(model.local / "tokenizer.json")), model, args)
     if args.question:
         chat.ask(" ".join(args.question))
     else:
