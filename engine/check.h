@@ -6,8 +6,9 @@
 struct Checks {
   enum { kInput, kOutput, kDown, kGated, kAttended, kSingle, kSingleAttended, kSingleOutput, kPrompt, kHead, kFollow, kKinds };
   static constexpr const char* names[kKinds] = {"input", "output", "feed-forward output", "feed-forward gate", "attention", "token", "attention of a token", "output of a token", "prompt", "output layer", "output layer of the guesses"};
-  // More than twice what rounding gives with 8,096 real prompts. Wrong numbers give about 1.
-  static constexpr double limits[kKinds] = {0.15, 0.15, 0.15, 0.2, 0.25, 0.03, 0.1, 0.03, 0.005, 0.04, 0.02};
+  // More than twice what rounding gives with real text. Wrong numbers give about 1. kPrompt: 0.0001 if the scales of the weights fit in
+  // bfloat16, as those of LFM3-1.7B. Otherwise the scales are rounded, and the errors are like those of kSingle.
+  static constexpr double limits[kKinds] = {0.15, 0.15, 0.15, 0.2, 0.25, 0.03, 0.1, 0.03, 0.03, 0.04, 0.02};
   unsigned next() { return state_ = state_ * 1664525 + 1013904223, state_ >> 8; }  // which token and which rows
   void note(int kind, double error) {
     require(error < limits[kind], std::string("the NPU returned wrong numbers: ") + names[kind] + ", error " + std::to_string(error));

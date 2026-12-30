@@ -1685,8 +1685,8 @@ class Model {
     const auto higher = std::greater<std::pair<float, int>>();
     std::nth_element(list.begin(), list.begin() + want - 1, list.end(), higher);
     list.resize(want);
-    // Tokens that are far below the best one never come: do not compute them.
-    const float floor = std::max_element(list.begin(), list.end())->first - 25 * how.temperature - 1;
+    // Tokens that are far below the best one never come: do not compute them. The best one can be up to 1.5 lower here than another one.
+    const float floor = std::max_element(list.begin(), list.end())->first - 25 * how.temperature - 4;
     std::erase_if(list, [&](const auto& c) { return c.first < floor; });
     for (auto& c : list) c.first = weaken(dot6(table_ + size_t(c.second) * kRow6, x), c.second);
     std::sort(list.begin(), list.end(), higher);
