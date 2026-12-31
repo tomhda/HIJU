@@ -84,11 +84,11 @@ Each cell shows the time to process the prompt and the corresponding input token
 
 | Tokens | HIJU<br>NPU | Artlite 0cb971a<br>NPU | FastFlowLM 1.0.18<br>NPU |
 |---:|---:|---:|---:|
-| 23–25 | 181 ms<br>133 tok/s | **91 ms**<br>263 tok/s | 193 ms<br>124 tok/s |
-| 128 | 183 ms<br>700 tok/s | **123 ms**<br>1,040 tok/s | 166 ms<br>769 tok/s |
-| 512 | 228 ms<br>2,250 tok/s | 264 ms<br>1,940 tok/s | **206 ms**<br>2,480 tok/s |
-| 1,024 | **395 ms**<br>2,590 tok/s | 448 ms<br>2,290 tok/s | 520 ms<br>1,970 tok/s |
-| 3,000 | **1,205 ms**<br>2,490 tok/s | 1,349 ms<br>2,220 tok/s | 1,307 ms<br>2,300 tok/s |
+| 23–25 | 181 ms<br>133 tok/s | **83 ms**<br>288 tok/s | 193 ms<br>124 tok/s |
+| 128 | 183 ms<br>700 tok/s | **120 ms**<br>1,070 tok/s | 166 ms<br>769 tok/s |
+| 512 | 228 ms<br>2,250 tok/s | 261 ms<br>1,960 tok/s | **206 ms**<br>2,480 tok/s |
+| 1,024 | **395 ms**<br>2,590 tok/s | 450 ms<br>2,280 tok/s | 520 ms<br>1,970 tok/s |
+| 3,000 | **1,205 ms**<br>2,490 tok/s | 1,293 ms<br>2,320 tok/s | 1,307 ms<br>2,300 tok/s |
 
 **End-to-end time and decode speed**
 
@@ -96,13 +96,13 @@ The first line in each cell includes both prompt processing and generation. The 
 
 | Prompt | Answer | HIJU | Artlite 0cb971a | FastFlowLM 1.0.18 |
 |---|---|---:|---:|---:|
-| Question, 23–25 tokens | Explanation, 200 tokens | **4.60 s**<br>45 tok/s | 7.32 s<br>28 tok/s | 9.80 s<br>21 tok/s |
-| Document, 128 tokens | Summary, 200 tokens | **4.56 s**<br>46 tok/s | 5.83 s<br>35 tok/s | 9.88 s<br>21 tok/s |
-| Document, 512 tokens | Summary, 200 tokens | **4.51 s**<br>47 tok/s | 6.25 s<br>33 tok/s | 9.49 s<br>22 tok/s |
-| Document, 1,024 tokens | Summary, 200 tokens | **4.69 s**<br>47 tok/s | 6.18 s<br>35 tok/s | 10.26 s<br>21 tok/s |
-| Document, 3,000 tokens | Summary, 200 tokens | **5.53 s**<br>46 tok/s | 7.47 s<br>33 tok/s | 11.31 s<br>20 tok/s |
+| Question, 23–25 tokens | Explanation, 200 tokens | **4.60 s**<br>45 tok/s | 6.73 s<br>30 tok/s | 9.80 s<br>21 tok/s |
+| Document, 128 tokens | Summary, 200 tokens | **4.56 s**<br>46 tok/s | 5.90 s<br>35 tok/s | 9.88 s<br>21 tok/s |
+| Document, 512 tokens | Summary, 200 tokens | **4.51 s**<br>47 tok/s | 6.30 s<br>33 tok/s | 9.49 s<br>22 tok/s |
+| Document, 1,024 tokens | Summary, 200 tokens | **4.69 s**<br>47 tok/s | 6.20 s<br>35 tok/s | 10.26 s<br>21 tok/s |
+| Document, 3,000 tokens | Summary, 200 tokens | **5.53 s**<br>46 tok/s | 7.01 s<br>35 tok/s | 11.31 s<br>20 tok/s |
 
-- Each value is the mean of an English and a Japanese prompt. Every prompt ran once, except for the questions with Artlite, which ran twice. We used greedy decoding and disabled reasoning.
+- Each value is the mean of an English and a Japanese prompt, with greedy decoding and reasoning disabled.
 - Artlite predicted tokens from the context. It did not start with the MTP file of this model.
 - FastFlowLM also has `qwen3.5-dflash2:4b`, a version with a draft model. It did not complete the benchmark on our PC because of NPU timeouts.
 - Average CPU usage of HIJU during decode was 0.2 to 0.3 cores.
