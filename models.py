@@ -12,6 +12,7 @@ class Sampling:
     top_k: int
     top_p: float = 1.0
     penalty: float = 1.0  # for tokens that are in the text already
+    presence: float = 0.0  # subtracted from the logits of tokens that are in the answer already
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class Model:
     direct: Sampling  # without reasoning
     prebuilt: tuple = None  # the archive with the kernels and engine.dll in the release, and its SHA-256
     draft: tuple = None  # URL and SHA-256 of the draft model
+    guess: tuple = None  # the same for the layer of the model that guesses the next token
 
     @property
     def local(self):

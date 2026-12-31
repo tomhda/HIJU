@@ -26,8 +26,8 @@ OUT = MODELS[MODEL].build
 WORK, XRT = OUT / "npu", LOCAL / "xrt_sdk/xrt"
 XRT_SDK = ("https://github.com/Xilinx/XRT/releases/download/2.21.75/xrt_windows_sdk.zip",
            "ccc244c2c423588972ade76142cdc01049477aaa39a35be97e782b97eb7c5295")
-# source, object file, definitions
-KERNELS = [("decode", "decode"), ("prefill", "prefill"), *(("prompt", f"prompt{k}", f"-DSECOND={k}", f"-DRUN=run{k}") for k in range(2))]
+
+
 def run(*command, **options):
     done = subprocess.run([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **options)
     if done.returncode:
@@ -68,7 +68,7 @@ def npu():
             "--get-npu-insts", f"--npu-insts-name={OUT / name}.bin", f"{name}.mlir", cwd=WORK)
 
     with ThreadPoolExecutor(2) as pool:
-        list(pool.map(lambda k: kernel(*k), KERNELS))
+        list(pool.map(lambda k: kernel(*k), SHAPE.kernels))
         list(pool.map(lambda s: stream(*s), SHAPE.streams(MODEL)))
 
 
@@ -89,7 +89,7 @@ def engine():
     env = msvc()
     cl = shutil.which("cl.exe", path=next(v for k, v in env.items() if k.upper() == "PATH"))
     run(cl, "/nologo", "/LD", "/EHsc", "/std:c++20", "/O2", "/MD", "/openmp", "/arch:AVX512", "/fp:contract", "/utf-8", "/DNDEBUG",
-        "/D__WINDOWS__", "/DWIN32_LEAN_AND_MEAN", "/Zc:__cplusplus", f"/I{WORK}", f"/I{XRT / 'include'}", ROOT / "engine/engine.cpp",
+        "/D__WINDOWS__", "/DWIN32_LEAN_AND_MEAN", "/Zc:__cplusplus", f"/I{WORK}", f"/I{XRT / 'include'}", ROOT / f"engine/{SHAPE.engine}.cpp",
         XRT / "lib/xrt_coreutil.lib", f"/Fo{OUT}\\", f"/Fe{OUT / 'engine.dll'}", env=env)
 
 

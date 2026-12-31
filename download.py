@@ -59,6 +59,8 @@ if __name__ == "__main__":
     if "--draft" in sys.argv[1:] and not model.draft:
         raise SystemExit("--draft is for LFM3-1.7B only")
     fetch("model.gguf", *model.weights, model.local)
+    if model.guess:
+        fetch("guess.gguf", *model.guess, model.local)
     fetch("tokenizer.json", *model.tokenizer, model.local)
     if "--draft" in sys.argv[1:]:
         fetch("draft.gguf", *model.draft, model.local)

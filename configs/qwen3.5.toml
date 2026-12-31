@@ -1,0 +1,36 @@
+# Qwen3.5-4B. The names of the numbers are those of config.json on Hugging Face where it has them.
+name = "Qwen3.5-4B"
+
+[model]
+architecture = "qwen35"                    # general.architecture in the GGUF file
+layers = "dddf dddf dddf dddf dddf dddf dddf dddf"  # d: Gated DeltaNet, f: attention to all tokens
+hidden_size = 2560
+intermediate_size = 9216
+num_attention_heads = 16
+num_key_value_heads = 4
+head_dim = 256
+vocab_size = 248320
+norm_eps = 1e-6
+rope_theta = 1e7
+partial_rotary_factor = 0.25
+q4_1_layers = 4                            # the first layers, whose ffn_down has Q4_1 weights in the GGUF file
+
+[files]                                    # URL and SHA-256
+weights = ["https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_0.gguf",
+           "298fcb5fe7a77ccc79745ae24751560c5ac56874caff4bb39b1f2055bd72b8bb"]
+# The layer of the model that guesses the next token (multi-token prediction)
+guess = ["https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/mtp-Qwen3.5-4B-Q4_0.gguf",
+         "ed8be990c89a87df4bfa09201707802fb0a59308ce10cda664a820ee352e71df"]
+tokenizer = ["https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/tokenizer.json",
+             "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"]
+
+[chat]
+stops = [248046, 248044]                   # the tokens that end an answer
+think = 248068
+end_think = 248069
+start = ""                                 # of the conversation
+thinking = "<think>\n"                     # start of an answer with reasoning
+answering = "<think>\n\n</think>\n\n"      # start of an answer without reasoning
+past = ""                                  # start of the earlier answers. They stay in the context without their reasoning
+usual = { temperature = 1.0, top_k = 20, top_p = 0.95, presence = 1.5 }
+direct = { temperature = 0.7, top_k = 20, top_p = 0.8, presence = 1.5 }  # without reasoning

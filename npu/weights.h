@@ -1,6 +1,5 @@
-// The products with the weights, for a core that computes one token
+// The products with the weights, for a core that computes one token. Include simd.h of the program first
 #pragma once
-#include "simd.h"
 
 // 32 rows x 512 columns. Weights are q + 8 in 4 bits; 0x43qq is exactly 128 + q in bfloat16. `first`: start from 0
 static __attribute__((noinline)) void product(const bfloat16 *__restrict x, const float *__restrict sums, const uint8_t *__restrict w, bool first, float *__restrict out) {

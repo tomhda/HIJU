@@ -4,11 +4,12 @@
 #pragma once
 
 struct Checks {
-  enum { kInput, kOutput, kDown, kGated, kAttended, kSingle, kSingleAttended, kSingleOutput, kPrompt, kHead, kFollow, kKinds };
-  static constexpr const char* names[kKinds] = {"input", "output", "feed-forward output", "feed-forward gate", "attention", "token", "attention of a token", "output of a token", "prompt", "output layer", "output layer of the guesses"};
+  enum { kInput, kOutput, kDown, kGated, kAttended, kSingle, kSingleAttended, kSingleOutput, kPrompt, kHead, kFollow, kEights, kKinds };
+  static constexpr const char* names[kKinds] = {"input", "output", "feed-forward output", "feed-forward gate", "attention", "token", "attention of a token", "output of a token", "prompt", "output layer", "output layer of the guesses", "prompt"};
   // More than twice what rounding gives with real text. Wrong numbers give about 1. kPrompt: 0.0001 if the scales of the weights fit in
-  // bfloat16, as those of LFM3-1.7B. Otherwise the scales are rounded, and the errors are like those of kSingle.
-  static constexpr double limits[kKinds] = {0.15, 0.15, 0.15, 0.2, 0.25, 0.03, 0.1, 0.03, 0.03, 0.04, 0.02};
+  // bfloat16, as those of LFM3-1.7B. Otherwise the scales are rounded, and the errors are like those of kSingle. kEights: a prompt of
+  // Qwen3.5-4B, where 8 inputs share an exponent.
+  static constexpr double limits[kKinds] = {0.15, 0.15, 0.15, 0.2, 0.25, 0.03, 0.1, 0.03, 0.03, 0.04, 0.02, 0.12};
   unsigned next() { return state_ = state_ * 1664525 + 1013904223, state_ >> 8; }  // which token and which rows
   void note(int kind, double error) {
     require(error < limits[kind], std::string("the NPU returned wrong numbers: ") + names[kind] + ", error " + std::to_string(error));
@@ -56,13 +57,6 @@ class RowSums {
   }
   // eight(i): rows 8 i to 8 i + 7 of the result for x. Returns the difference, relative to the size of such a sum.
   template <class F> double error(int g, const float* x, F eight) const {
-    const float* s = &sums_[size_t(g) * columns_];
-    __m512 a = _mm512_setzero_ps(), b = a, n = a, m = a;
-    for (int i = 0; i < columns_; i += 32) {
-      const __m512 v = _mm512_loadu_ps(x + i), w = _mm512_loadu_ps(x + i + 16);
-      a = _mm512_fmadd_ps(v, _mm512_loadu_ps(s + i), a), b = _mm512_fmadd_ps(w, _mm512_loadu_ps(s + i + 16), b);
-      n = _mm512_fmadd_ps(v, v, n), m = _mm512_fmadd_ps(w, w, m);
-    }
     __m256 plus = _mm256_setzero_ps(), minus = plus;
     const size_t end = (rows_ + 7) / 8, count = g == kAll ? end : 4;
     for (size_t r = g == kAll ? 0 : size_t(g) * 4; r < end; r += g == kAll ? end : kGroups * 4)
@@ -71,7 +65,17 @@ class RowSums {
         const __mmask8 k = signs(i);
         plus = _mm256_mask_add_ps(plus, static_cast<__mmask8>(~k), plus, v), minus = _mm256_mask_add_ps(minus, k, minus, v);
       }
-    const float have = _mm512_reduce_add_ps(_mm512_zextps256_ps512(_mm256_sub_ps(plus, minus)));
+    return error_of(g, x, _mm512_reduce_add_ps(_mm512_zextps256_ps512(_mm256_sub_ps(plus, minus))));
+  }
+  // The same for a sum with these signs that the caller has computed
+  double error_of(int g, const float* x, float have) const {
+    const float* s = &sums_[size_t(g) * columns_];
+    __m512 a = _mm512_setzero_ps(), b = a, n = a, m = a;
+    for (int i = 0; i < columns_; i += 32) {
+      const __m512 v = _mm512_loadu_ps(x + i), w = _mm512_loadu_ps(x + i + 16);
+      a = _mm512_fmadd_ps(v, _mm512_loadu_ps(s + i), a), b = _mm512_fmadd_ps(w, _mm512_loadu_ps(s + i + 16), b);
+      n = _mm512_fmadd_ps(v, v, n), m = _mm512_fmadd_ps(w, w, m);
+    }
     const double want = _mm512_reduce_add_ps(_mm512_add_ps(a, b)), size = std::sqrt(double(_mm512_reduce_add_ps(_mm512_add_ps(n, m))));
     return std::abs(have - want) / (size_[g] * size + 1e-9);
   }

@@ -100,14 +100,13 @@ class Copies:
         self.right[self.kind] += ((right if right < self.count else max(right, old) + 4) - old) / 4
 
 
-class Engine:
-    """One conversation. Use it from one thread at a time."""
+class Session:
+    """engine.dll with a model, opened again after an NPU error. A class for a model has reset() and start(), which returns a handle."""
 
     # Idle OpenMP threads must sleep: spinning slows the NPU runs.
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
-    def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True, draft_model=None, build=ROOT / "build"):
-        """build: the folder with the NPU kernels and engine.dll of this model"""
+    def __init__(self, build):
         try:
             d = self.dll = c.CDLL(str(Path(build) / "engine.dll"))
         except OSError as e:
@@ -115,33 +114,15 @@ class Engine:
         if not hasattr(d, "lfm3_architecture"):
             raise RuntimeError(f"the files in {build} belong to another version: python download.py, or build.py if you built them yourself")
         d.lfm3_error.restype = d.lfm3_architecture.restype = c.c_char_p
-        d.lfm3_open.restype = c.c_void_p
-        d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
-        d.lfm3_open_draft.restype = c.c_void_p
-        d.lfm3_open_draft.argtypes = [*d.lfm3_open.argtypes, c.c_char_p]
-        d.lfm3_draft.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p, c.c_int]
         d.lfm3_step.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
         d.lfm3_prompt.argtypes = [c.c_void_p, c.c_void_p, c.c_int]
-        d.lfm3_last.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
-        d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_float, c.c_void_p]
-        d.lfm3_follow_tree.argtypes = d.lfm3_follow.argtypes[:2] + [c.c_void_p] + d.lfm3_follow.argtypes[2:]
-        d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
-        d.lfm3_reset.argtypes = d.lfm3_close.argtypes = d.lfm3_back.argtypes = [c.c_void_p]
-        d.lfm3_times.argtypes = d.lfm3_test.argtypes = d.lfm3_save.argtypes = d.lfm3_second.argtypes = [c.c_void_p, c.c_void_p]
-        self.arguments = str(model).encode(), str(build).encode(), context, threads
-        self.draft_model = draft_model and str(draft_model).encode()
-        self.recovered, self.failure = 0, None  # how often the NPU had to be opened again, and why the last time
-        self._open()
+        d.lfm3_reset.argtypes = d.lfm3_close.argtypes = [c.c_void_p]
         self.architecture, self.vocabulary = d.lfm3_architecture().decode(), d.lfm3_vocabulary()
-        self.logits = np.empty(self.vocabulary, np.float32)
-        self.states = np.empty(d.lfm3_saved_floats(), np.float32)
-        self.context, self.drafts = context, Drafts(self.architecture) if drafts else None
-        self.steps = self.accepted = 0  # runs of step(), and how often it had the logits already
-        self.reset()
+        self.recovered, self.failure = 0, None  # how often the NPU had to be opened again, and why the last time
 
     def _open(self):
         for _ in range(2):  # the first run after an NPU error can fail too
-            self.handle = self.dll.lfm3_open_draft(*self.arguments, self.draft_model) if self.draft_model else self.dll.lfm3_open(*self.arguments)
+            self.handle = self.start()
             if self.handle or not self._npu_error():
                 break
         if not self.handle:
@@ -154,15 +135,6 @@ class Engine:
         if self.handle:
             self.dll.lfm3_close(self.handle)
             self.handle = None
-
-    def reset(self):
-        self.dll.lfm3_reset(self.handle)
-        self.tokens, self.saved, self.reused = [], 0, 0  # what the context holds, the position of `states`, see read()
-        self.rough = 0  # the tokens before this position were read by the program for prompts of more than 64 tokens
-        self.stepped = self.saved_stepped = False  # is there a token from step() in the context, and before `saved`? See guesses()
-        self.draft, self.learned = None, 0  # the guess that the NPU has computed, how many of `tokens` the guesses know
-        if self.drafts:
-            self.drafts.last = None
 
     def _check(self, failed):
         if failed:
@@ -191,6 +163,46 @@ class Engine:
                 break
             self.failure = self.dll.lfm3_error().decode(errors="replace")
         self._check(True)
+
+
+class Engine(Session):
+    """One conversation. Use it from one thread at a time."""
+
+    def __init__(self, model=ROOT / "local/model.gguf", context=4096, threads=4, drafts=True, draft_model=None, build=ROOT / "build"):
+        """build: the folder with the NPU kernels and engine.dll of this model"""
+        super().__init__(build)
+        d = self.dll
+        d.lfm3_open.restype = c.c_void_p
+        d.lfm3_open.argtypes = [c.c_char_p, c.c_char_p, c.c_int, c.c_int]
+        d.lfm3_open_draft.restype = c.c_void_p
+        d.lfm3_open_draft.argtypes = [*d.lfm3_open.argtypes, c.c_char_p]
+        d.lfm3_draft.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_void_p, c.c_void_p, c.c_void_p, c.c_int]
+        d.lfm3_last.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p]
+        d.lfm3_follow.argtypes = [c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_void_p, c.c_int, c.c_void_p, c.c_int, c.c_int, c.c_float, c.c_float, c.c_float, c.c_void_p]
+        d.lfm3_follow_tree.argtypes = d.lfm3_follow.argtypes[:2] + [c.c_void_p] + d.lfm3_follow.argtypes[2:]
+        d.lfm3_restore.argtypes = [c.c_void_p, c.c_int, c.c_void_p]
+        d.lfm3_back.argtypes = [c.c_void_p]
+        d.lfm3_times.argtypes = d.lfm3_test.argtypes = d.lfm3_save.argtypes = d.lfm3_second.argtypes = [c.c_void_p, c.c_void_p]
+        self.arguments = str(model).encode(), str(build).encode(), context, threads
+        self.draft_model = draft_model and str(draft_model).encode()
+        self._open()
+        self.logits = np.empty(self.vocabulary, np.float32)
+        self.states = np.empty(d.lfm3_saved_floats(), np.float32)
+        self.context, self.drafts = context, Drafts(self.architecture) if drafts else None
+        self.steps = self.accepted = 0  # runs of step(), and how often it had the logits already
+        self.reset()
+
+    def start(self):
+        return self.dll.lfm3_open_draft(*self.arguments, self.draft_model) if self.draft_model else self.dll.lfm3_open(*self.arguments)
+
+    def reset(self):
+        self.dll.lfm3_reset(self.handle)
+        self.tokens, self.saved, self.reused = [], 0, 0  # what the context holds, the position of `states`, see read()
+        self.rough = 0  # the tokens before this position were read by the program for prompts of more than 64 tokens
+        self.stepped = self.saved_stepped = False  # is there a token from step() in the context, and before `saved`? See guesses()
+        self.draft, self.learned = None, 0  # the guess that the NPU has computed, how many of `tokens` the guesses know
+        if self.drafts:
+            self.drafts.last = None
 
     def read(self, tokens, predict=True):
         """Make `tokens` the whole context and return the logits of the last one.

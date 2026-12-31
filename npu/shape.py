@@ -8,6 +8,8 @@ from functools import cached_property
 from pathlib import Path
 import tomllib
 
+import qwen35_shape
+
 CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 CHUNK = 2304                                                       # words, as in layout.h
 MARKS = PIECES, WINDOW, STRIDE, START = 102, 106, 131, 137         # of decode_graph.py: see there
@@ -42,6 +44,10 @@ class Shape:
     first_token_apart: bool = False
     q4_1_layers: int = 0
     draft: bool = False
+
+    # For build.py: the source file in engine/, and source, object file, definitions of the kernels
+    engine = "engine"
+    kernels = ("decode", "decode"), ("prefill", "prefill"), *(("prompt", f"prompt{k}", f"-DSECOND={k}", f"-DRUN=run{k}") for k in range(2))
 
     def __post_init__(self):
         """What the kernels and the engine can compute"""
@@ -227,4 +233,6 @@ constexpr int kFirstPart = {self.first}, kNextPart = {self.next};
 def read(model):
     with (CONFIGS / f"{model}.toml").open("rb") as f:
         config = tomllib.load(f)
+    if config["model"]["architecture"] == "qwen35":
+        return qwen35_shape.Shape(**config["model"])
     return Shape(**config["model"], draft="draft" in config["files"])

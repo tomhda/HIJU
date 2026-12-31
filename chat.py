@@ -1,4 +1,4 @@
-"""Chat with LFM3-1.7B or Qwen3-1.7B on the NPU engine."""
+"""Chat with a model on the NPU engine."""
 import argparse, ctypes, os, signal, sys, time
 from pathlib import Path
 
@@ -6,7 +6,8 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "engine"))
 import numpy as np
 from tokenizers import Tokenizer
-from lfm3 import PREDICT, Copies, Engine
+import lfm3, qwen35
+from lfm3 import PREDICT, Copies
 from models import DEFAULT, MODELS
 
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
@@ -18,9 +19,10 @@ JAPANESE = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x11  # 
 say = lambda english, japanese: print(japanese if JAPANESE else english)
 
 
-def sample(logits, seen, banned, rng, temperature, top_k, penalty, top_p):
+def sample(logits, seen, banned, rng, temperature, top_k, penalty, top_p, presence=0.0):
     y = logits.copy()
     ids = np.fromiter(seen, int)
+    y[ids] -= presence
     y[ids] = np.where(y[ids] > 0, y[ids] / penalty, y[ids] * penalty)
     y[banned] = -np.inf
     if temperature == 0:
@@ -41,9 +43,9 @@ class Chat:
         self.engine, self.tok, self.model, self.args = engine, tok, model, args
         how = model.direct if args.no_think else model.usual
         temperature = how.temperature if args.temperature is None else args.temperature
-        self.sampling = dict(temperature=temperature, top_k=how.top_k, penalty=how.penalty, top_p=how.top_p)
+        self.sampling = dict(temperature=temperature, top_k=how.top_k, penalty=how.penalty, top_p=how.top_p) | ({"presence": how.presence} if how.presence else {})
         self.rng = np.random.default_rng(args.seed)
-        self.copies = Copies(engine.architecture)
+        self.copies = None if model.guess else Copies(engine.architecture)
         self.usual = self.RIGHT  # how many guesses of the draft model were right lately
         self.turns = []  # the tokens of each question with its answer
 
@@ -56,11 +58,12 @@ class Chat:
 
     def answer(self, y, ids, limit, thinking):
         """The tokens behind `ids`, at most `limit`, without the end token. y: the logits behind `ids`"""
-        model, how, seen, count = self.model, self.sampling, set(ids), 0
+        model, how, count = self.model, self.sampling, 0
+        seen = set() if "presence" in how else set(ids)
         special = (*model.stops, model.think, model.end_think)
         banned = lambda: [model.think] if thinking else [model.think, model.end_think]
         new = [sample(y, seen, banned(), self.rng, **how)]
-        draft = not self.engine.stepped
+        draft = not model.guess and not self.engine.stepped
         while True:
             for token in new:
                 if token in model.stops:
@@ -71,6 +74,10 @@ class Chat:
                 thinking = thinking and token != model.end_think
             if count >= limit:
                 return
+            if model.guess:
+                guesses = self.engine.guesses(token, limit - count - 1, special)
+                new = self.engine.follow(token, guesses, seen, banned(), rng=self.rng, **how)
+                continue
             # The context has all tokens but the last one. Text that repeats an earlier part comes many tokens at a time.
             guesses = self.copies.draft(self.engine.tokens + [token], limit - count - 1)
             ends = [i for i, t in enumerate(guesses) if t in special]  # the banned tokens change here
@@ -107,7 +114,8 @@ class Chat:
 
         self.usual = (self.usual + self.RIGHT) / 2  # the next answer can be of another kind
         begin = time.perf_counter()
-        y = self.engine.read(ids, self.predict(len(ids)))
+        # The next question comes without the start of this answer.
+        y = self.engine.read(ids, loose=len(think)) if model.guess else self.engine.read(ids, self.predict(len(ids)))
         ready, count, part, thinking = time.perf_counter(), 0, [], not args.no_think
         shown = ""
         limit = min(args.max_tokens or args.context, args.context - len(ids))
@@ -162,10 +170,13 @@ def main():
         p.error("--draft is for LFM3-1.7B only")
     draft = model.local / "draft.gguf" if args.draft else None
     option = "" if args.model == DEFAULT else f" {args.model}"
-    for path in model.local / "model.gguf", model.local / "tokenizer.json", model.build / "engine.dll", *([draft] if draft else []):
+    for path in model.local / "model.gguf", model.local / "tokenizer.json", model.build / "engine.dll", *([draft] if draft else []), *([model.local / "guess.gguf"] if model.guess else []):
         if not path.is_file():
             raise SystemExit(f"{path.relative_to(ROOT).as_posix()} is missing: python download.py{' --draft' if path == draft else option}")
-    engine = Engine(model.local / "model.gguf", context=args.context, draft_model=draft, build=model.build)
+    if model.guess:
+        engine = qwen35.Engine(model.local / "model.gguf", model.local / "guess.gguf", args.context, build=model.build)
+    else:
+        engine = lfm3.Engine(model.local / "model.gguf", context=args.context, draft_model=draft, build=model.build)
     chat = Chat(engine, Tokenizer.from_file(str(model.local / "tokenizer.json")), model, args)
     if args.question:
         chat.ask(" ".join(args.question))
