@@ -1,6 +1,6 @@
 # HIJU
 
-HIJU (飛鷲, "soaring eagle") is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) and [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF), and loads Q4_0 GGUF files directly.
+HIJU (飛鷲, "soaring eagle") is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF), [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF) and [Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF), and loads Q4_0 GGUF files directly.
 
 [日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md)
 
@@ -74,12 +74,45 @@ The first line in each cell includes both prompt processing and generation. The 
 
 Each value in both tables is the median of four runs, two with an English and two with a Japanese prompt. We used greedy decoding, disabled reasoning and did not predict tokens. Average CPU usage of HIJU during decode was 0.2 to 0.3 cores.
 
+### Qwen3.5-4B
+
+These benchmarks ran on the same processor, with the NPU in Performance mode. HIJU, Artlite and FastFlowLM were measured in separate sessions. HIJU and Artlite loaded the same Q4_0 GGUF file, and FastFlowLM loaded its own file for `qwen3.5:4b`. HIJU used the multi-token prediction (MTP) layer of the model for speculative decoding.
+
+**Prefill**
+
+Each cell shows the time to process the prompt and the corresponding input tokens per second.
+
+| Tokens | HIJU<br>NPU | Artlite 0cb971a<br>NPU | FastFlowLM 1.0.18<br>NPU |
+|---:|---:|---:|---:|
+| 23–25 | 181 ms<br>133 tok/s | **91 ms**<br>263 tok/s | 193 ms<br>124 tok/s |
+| 128 | 183 ms<br>700 tok/s | **123 ms**<br>1,040 tok/s | 166 ms<br>769 tok/s |
+| 512 | 228 ms<br>2,250 tok/s | 264 ms<br>1,940 tok/s | **206 ms**<br>2,480 tok/s |
+| 1,024 | **395 ms**<br>2,590 tok/s | 448 ms<br>2,290 tok/s | 520 ms<br>1,970 tok/s |
+| 3,000 | **1,205 ms**<br>2,490 tok/s | 1,349 ms<br>2,220 tok/s | 1,307 ms<br>2,300 tok/s |
+
+**End-to-end time and decode speed**
+
+The first line in each cell includes both prompt processing and generation. The second line measures generation alone.
+
+| Prompt | Answer | HIJU | Artlite 0cb971a | FastFlowLM 1.0.18 |
+|---|---|---:|---:|---:|
+| Question, 23–25 tokens | Explanation, 200 tokens | **4.60 s**<br>45 tok/s | 7.32 s<br>28 tok/s | 9.80 s<br>21 tok/s |
+| Document, 128 tokens | Summary, 200 tokens | **4.56 s**<br>46 tok/s | 5.83 s<br>35 tok/s | 9.88 s<br>21 tok/s |
+| Document, 512 tokens | Summary, 200 tokens | **4.51 s**<br>47 tok/s | 6.25 s<br>33 tok/s | 9.49 s<br>22 tok/s |
+| Document, 1,024 tokens | Summary, 200 tokens | **4.69 s**<br>47 tok/s | 6.18 s<br>35 tok/s | 10.26 s<br>21 tok/s |
+| Document, 3,000 tokens | Summary, 200 tokens | **5.53 s**<br>46 tok/s | 7.47 s<br>33 tok/s | 11.31 s<br>20 tok/s |
+
+- Each value is the mean of an English and a Japanese prompt. Every prompt ran once, except for the questions with Artlite, which ran twice. We used greedy decoding and disabled reasoning.
+- Artlite predicted tokens from the context. It did not start with the MTP file of this model.
+- FastFlowLM also has `qwen3.5-dflash2:4b`, a version with a draft model. It did not complete the benchmark on our PC because of NPU timeouts.
+- Average CPU usage of HIJU during decode was 0.2 to 0.3 cores.
+
 [Performance by input length and task, including CPU usage](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 
 ## Requirements
 
 - Windows 11 on a processor with an XDNA 2 NPU. Tested on a Ryzen AI 7 PRO 350 with 32 GB of memory and NPU driver 32.0.20102.4480.
-- With the default context of 4,096 tokens, about 4.5 GB of free memory for LFM3-1.7B and 5.5 GB for Qwen3-1.7B. `--draft` needs 0.6 GB more.
+- With the default context of 4,096 tokens, about 4.5 GB of free memory for LFM3-1.7B, 5.5 GB for Qwen3-1.7B and 8.0 GB for Qwen3.5-4B. `--draft` needs 0.6 GB more.
 - 64-bit Python 3.12.
 - [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) (x64).
 
@@ -107,25 +140,31 @@ For Qwen3-1.7B, download its weights, tokenizer and prebuilt files (1.1 GB):
 .venv\Scripts\python download.py qwen3
 ```
 
+For Qwen3.5-4B, download its weights, MTP layer, tokenizer and prebuilt files (3.0 GB):
+
+```powershell
+.venv\Scripts\python download.py qwen3.5
+```
+
 ## Usage
 
 ```powershell
 .venv\Scripts\python chat.py "Why is the sky blue?"
 ```
 
-For Qwen3-1.7B, add `--model qwen3`. Without a question, `chat.py` starts an interactive conversation.
+For Qwen3-1.7B, add `--model qwen3`, and for Qwen3.5-4B `--model qwen3.5`. Without a question, `chat.py` starts an interactive conversation.
 
 | Input or option | Effect |
 |---|---|
 | `/new` | Start a new conversation |
 | Ctrl+C | Stop the answer |
 | Empty line | Exit |
-| `--model` | `lfm3` (default) or `qwen3` |
+| `--model` | `lfm3` (default), `qwen3` or `qwen3.5` |
 | `--no-think` | Disable reasoning |
 | `--draft` | LFM3-1.7B only: speculative decoding with DFlash2. Faster decode, 0.6 GB more memory and about twice the CPU load. Not used where it is expected to be slower, such as in a long context |
-| `--context` | Context length in tokens (default 4096). Up to 9,472 with Qwen3-1.7B |
+| `--context` | Context length in tokens (default 4096). Up to 9,472 with Qwen3-1.7B and 4,096 with Qwen3.5-4B |
 | `--max-tokens` | Maximum length of an answer, including the reasoning (default: until the context is full) |
-| `--temperature` | Sampling temperature. Default 0.1 for LFM3-1.7B; for Qwen3-1.7B 0.6, or 0.7 with `--no-think`. 0 selects greedy decoding |
+| `--temperature` | Sampling temperature. Default 0.1 for LFM3-1.7B; for Qwen3-1.7B 0.6 and for Qwen3.5-4B 1.0, or 0.7 with `--no-think`. 0 selects greedy decoding |
 
 When a conversation no longer fits in the context, the oldest questions and answers are removed.
 
@@ -151,7 +190,7 @@ engine.close()
 
 `read()` takes the whole context and processes only the tokens that follow the part already held by the engine. `step()` appends one token.
 
-For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="build/qwen3")`. [`configs/`](configs) contains the dimensions, the special tokens and the chat template of each model.
+For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="build/qwen3")`. For Qwen3.5-4B, import `Engine` from `qwen35`: `engine.follow(token, engine.guesses(token))` appends a token, verifies the prediction for the next one and returns the one or two tokens that follow. [`configs/`](configs) contains the dimensions, the special tokens and the chat template of each model.
 
 ### Accuracy check
 
@@ -160,7 +199,7 @@ For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="
 .venv\Scripts\python check_model.py
 ```
 
-`check_model.py qwen3` checks Qwen3-1.7B.
+`check_model.py qwen3` checks Qwen3-1.7B, and `check_model.py qwen3.5` checks Qwen3.5-4B.
 
 ## Build from source
 
@@ -171,8 +210,8 @@ The build needs [Build Tools for Visual Studio](https://visualstudio.microsoft.c
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and replaces the files in `build/` in about 50 seconds. `build.py qwen3` writes the files for Qwen3-1.7B to `build/qwen3/`. The argument is the name of a file in [`configs/`](configs): see [Model configurations](docs/how-it-works.md#model-configurations).
+`requirements-build.txt` installs the compilers for the NPU, [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 and [Peano](https://github.com/Xilinx/llvm-aie) (634 MB to download, 1.8 GB installed). `build.py` fetches the [XRT](https://github.com/Xilinx/XRT) SDK (71 MB) and replaces the files in `build/` in about 50 seconds. `build.py qwen3` writes the files for Qwen3-1.7B to `build/qwen3/`, and `build.py qwen3.5` those for Qwen3.5-4B to `build/qwen3.5/`. The argument is the name of a file in [`configs/`](configs): see [Model configurations](docs/how-it-works.md#model-configurations).
 
 ## License
 
-The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer of LFM3-1.7B are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE). [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) and its GGUF file by Unsloth are available under the Apache License 2.0.
+The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer of LFM3-1.7B are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE). [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) and its GGUF file by Unsloth are available under the Apache License 2.0. The same license applies to [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B), its [GGUF file](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) by Unsloth and the [GGUF file of its MTP layer](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) by ggml-org.

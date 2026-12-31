@@ -1,6 +1,6 @@
 # HIJU
 
-HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)と[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
+HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)、[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)、[Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
 
 [English](../../README.md) · [仕組み](how-it-works.md)
 
@@ -74,12 +74,45 @@ Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電�
 
 どちらの表も、英語と日本語のプロンプトを 2 回ずつ実行した 4 回の中央値。temperature 0 で実行し、思考モードとトークンの予測を無効にした。HIJU の生成中の平均 CPU 負荷は 0.2〜0.3 コアだった。
 
+### Qwen3.5-4B
+
+同じ PC で、HIJU、Artlite、FastFlowLM を別の時間帯に測定した。NPU の電源モードは Performance。HIJU と Artlite は同じ Q4_0 形式の GGUF ファイル、FastFlowLM は `qwen3.5:4b` 用の独自形式のファイルを使用した。HIJU は、モデルに付属する MTP（multi-token prediction）の層による投機的デコードを使う。
+
+**入力処理（prefill）**
+
+上段は入力処理にかかった時間、下段は 1 秒あたりの入力トークン数。
+
+| トークン数 | HIJU<br>NPU | Artlite 0cb971a<br>NPU | FastFlowLM 1.0.18<br>NPU |
+|---:|---:|---:|---:|
+| 23〜25 | 181 ms<br>133 tok/s | **91 ms**<br>263 tok/s | 193 ms<br>124 tok/s |
+| 128 | 183 ms<br>700 tok/s | **123 ms**<br>1,040 tok/s | 166 ms<br>769 tok/s |
+| 512 | 228 ms<br>2,250 tok/s | 264 ms<br>1,940 tok/s | **206 ms**<br>2,480 tok/s |
+| 1,024 | **395 ms**<br>2,590 tok/s | 448 ms<br>2,290 tok/s | 520 ms<br>1,970 tok/s |
+| 3,000 | **1,205 ms**<br>2,490 tok/s | 1,349 ms<br>2,220 tok/s | 1,307 ms<br>2,300 tok/s |
+
+**入力から生成完了までの時間と生成速度**
+
+各欄の上段は入力処理を含む合計時間、下段は生成中の速度を示す。
+
+| プロンプト | 回答 | HIJU | Artlite 0cb971a | FastFlowLM 1.0.18 |
+|---|---|---:|---:|---:|
+| 23〜25 トークンの質問 | 説明文 200 トークン | **4.60 秒**<br>45 tok/s | 7.32 秒<br>28 tok/s | 9.80 秒<br>21 tok/s |
+| 128 トークンの文書 | 要約 200 トークン | **4.56 秒**<br>46 tok/s | 5.83 秒<br>35 tok/s | 9.88 秒<br>21 tok/s |
+| 512 トークンの文書 | 要約 200 トークン | **4.51 秒**<br>47 tok/s | 6.25 秒<br>33 tok/s | 9.49 秒<br>22 tok/s |
+| 1,024 トークンの文書 | 要約 200 トークン | **4.69 秒**<br>47 tok/s | 6.18 秒<br>35 tok/s | 10.26 秒<br>21 tok/s |
+| 3,000 トークンの文書 | 要約 200 トークン | **5.53 秒**<br>46 tok/s | 7.47 秒<br>33 tok/s | 11.31 秒<br>20 tok/s |
+
+- 表の値は、英語と日本語のプロンプトの平均。各プロンプトを 1 回ずつ実行した（Artlite の質問だけは 2 回ずつ）。temperature 0 で実行し、思考モードを無効にした。
+- Artlite は、コンテキストからトークンを予測する設定で測定した。このモデルの MTP のファイルを指定すると起動しなかった。
+- FastFlowLM には、ドラフトモデルを使う `qwen3.5-dflash2:4b` もある。この PC では NPU のタイムアウトで停止し、測定を完了できなかった。
+- HIJU の生成中の平均 CPU 負荷は 0.2〜0.3 コアだった。
+
 [入力長・タスク別の性能と CPU 負荷](how-it-works.md#性能) · [transformers との精度の比較](how-it-works.md#精度)
 
 ## 必要な環境
 
 - XDNA 2 の NPU を搭載した Windows 11 の PC。Ryzen AI 7 PRO 350、メモリ 32 GB、NPU ドライバー 32.0.20102.4480 で検証している。
-- 空きメモリ（コンテキスト長が既定の 4,096 トークンの場合）。LFM3-1.7B は約 4.5 GB、Qwen3-1.7B は約 5.5 GB。`--draft` を使う場合はさらに 0.6 GB。
+- 空きメモリ（コンテキスト長が既定の 4,096 トークンの場合）。LFM3-1.7B は約 4.5 GB、Qwen3-1.7B は約 5.5 GB、Qwen3.5-4B は約 8.0 GB。`--draft` を使う場合はさらに 0.6 GB。
 - 64 ビット版の Python 3.12。
 - [Microsoft Visual C++ 再頒布可能パッケージ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist)（x64）。
 
@@ -107,25 +140,31 @@ Qwen3-1.7B を使う場合は、専用の重み、トークナイザー、ビル
 .venv\Scripts\python download.py qwen3
 ```
 
+Qwen3.5-4B を使う場合は、専用の重み、MTP の層、トークナイザー、ビルド済みファイル（計 3.0 GB）を取得する。
+
+```powershell
+.venv\Scripts\python download.py qwen3.5
+```
+
 ## 使い方
 
 ```powershell
 .venv\Scripts\python chat.py "空が青いのはなぜですか？"
 ```
 
-Qwen3-1.7B は `--model qwen3` を付けて使う。質問を付けずに起動すると対話モードになる。
+Qwen3-1.7B は `--model qwen3`、Qwen3.5-4B は `--model qwen3.5` を付けて使う。質問を付けずに起動すると対話モードになる。
 
 | 入力・オプション | 動作 |
 |---|---|
 | `/new` | 新しい会話を始める |
 | Ctrl+C | 回答を止める |
 | 空行 | 終了する |
-| `--model` | `lfm3`（既定）または `qwen3` |
+| `--model` | `lfm3`（既定）、`qwen3`、`qwen3.5` |
 | `--no-think` | 思考モードを無効にする |
 | `--draft` | LFM3-1.7B 専用。DFlash2 による投機的デコードを使う。decode が速くなり、メモリが 0.6 GB 増え、CPU 負荷は約 2 倍になる。長いコンテキストなど、速くならないと見込まれる場合は使わない |
-| `--context` | コンテキスト長（既定 4096）。Qwen3-1.7B の上限は 9,472 |
+| `--context` | コンテキスト長（既定 4096）。上限は Qwen3-1.7B が 9,472、Qwen3.5-4B が 4,096 |
 | `--max-tokens` | 思考を含む 1 回の回答の最大トークン数（既定はコンテキストの上限まで） |
-| `--temperature` | サンプリングの temperature。既定は LFM3-1.7B が 0.1、Qwen3-1.7B が 0.6（`--no-think` では 0.7）。0 にすると、常に最も確率の高いトークンを選ぶ |
+| `--temperature` | サンプリングの temperature。既定は LFM3-1.7B が 0.1、Qwen3-1.7B が 0.6、Qwen3.5-4B が 1.0（Qwen の 2 つは `--no-think` では 0.7）。0 にすると、常に最も確率の高いトークンを選ぶ |
 
 会話がコンテキストに収まらなくなると、古い質問と回答から順に外す。
 
@@ -151,7 +190,7 @@ engine.close()
 
 `read()` はコンテキスト全体を受け取り、エンジンが保持している部分に続くトークンだけを処理する。`step()` は 1 トークンを追加する。
 
-Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とする。モデルごとの寸法、特別なトークン、チャットテンプレートは [`configs/`](../../configs) にある。
+Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とする。Qwen3.5-4B では `qwen35` から `Engine` を読み込む。`engine.follow(token, engine.guesses(token))` は、1 トークンを追加して次のトークンの予測を検証し、続く 1〜2 トークンを返す。モデルごとの寸法、特別なトークン、チャットテンプレートは [`configs/`](../../configs) にある。
 
 ### 精度の検証
 
@@ -160,7 +199,7 @@ Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とす
 .venv\Scripts\python check_model.py
 ```
 
-Qwen3-1.7B は `check_model.py qwen3` で検証する。
+Qwen3-1.7B は `check_model.py qwen3`、Qwen3.5-4B は `check_model.py qwen3.5` で検証する。
 
 ## ソースからのビルド
 
@@ -171,8 +210,8 @@ Qwen3-1.7B は `check_model.py qwen3` で検証する。
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に作る。引数は [`configs/`](../../configs) のファイル名で、設定の内容は[モデルの構成](how-it-works.md#モデルの構成)に示す。
+`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に、`build.py qwen3.5` は Qwen3.5-4B 用のファイルを `build/qwen3.5/` に作る。引数は [`configs/`](../../configs) のファイル名で、設定の内容は[モデルの構成](how-it-works.md#モデルの構成)に示す。
 
 ## ライセンス
 
-コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。
+コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)、Unsloth が配布する [GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)、ggml-org が配布する [MTP の層の GGUF](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) も同じ。

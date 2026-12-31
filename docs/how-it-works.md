@@ -2,7 +2,7 @@
 
 [Usage](../README.md) · [日本語](ja/how-it-works.md)
 
-This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b) lists the differences with the other model.
+This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b) and [Qwen3.5-4B](#qwen35-4b) describe the differences with the other models.
 
 ## Division of work
 
@@ -38,6 +38,8 @@ In decode, one NPU run is a complete forward pass for two consecutive tokens. In
 | [`engine/draft.h`](../engine/draft.h) | Host side of the draft model |
 | [`engine/check.h`](../engine/check.h) | Checks of the NPU results |
 | [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
+| [`npu/qwen35/`](../npu/qwen35), [`npu/qwen35_shape.py`](../npu/qwen35_shape.py) | AIE2P kernels, data movement and instruction streams for Qwen3.5-4B |
+| [`engine/qwen35.cpp`](../engine/qwen35.cpp), [`engine/qwen35_prefill.h`](../engine/qwen35_prefill.h), [`engine/qwen35_weights.h`](../engine/qwen35_weights.h), [`engine/qwen35.py`](../engine/qwen35.py) | Host side and Python binding for Qwen3.5-4B |
 
 ## Decode
 
@@ -144,7 +146,7 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 | `vocab_size` | Multiple of 128, up to 161,280 | Multiple of 128, up to 184,320 |
 | Sliding window, convolution length | 256, 7 | – |
 
-The draft model requires the dimensions of LFM3-1.7B.
+The draft model requires the dimensions of LFM3-1.7B. The third architecture, `qwen35`, only accepts the dimensions of Qwen3.5-4B.
 
 [`configs/qwen3-0.6b.toml`](../configs/qwen3-0.6b.toml) describes Qwen3-0.6B. The release has no prebuilt files for it: `download.py qwen3-0.6b` downloads the weights, and `build.py qwen3-0.6b` builds the kernels and `engine.dll`.
 
@@ -163,6 +165,45 @@ Qwen3-1.7B has 28 layers, all with attention over the whole context. The two pre
 
 The GGUF file stores `ffn_down` of the first three layers as Q4_1, whose values have an offset for every 32 columns. The engine computes the product of the offsets from the sums of 32 inputs, as 512 additional columns with the format of the Q4_0 weights.
 
+## Qwen3.5-4B
+
+The language model of Qwen3.5-4B has 32 layers and a hidden size of 2,560. Every fourth layer has attention over the whole context. The other 24 layers have a Gated DeltaNet, a linear attention with a state of 32 × 128 × 128 values in each layer. HIJU has separate NPU programs for this model.
+
+| Device | Work |
+|---|---|
+| NPU | Matrix products, SiLU gates, the states of the Gated DeltaNets, attention, and the 2-bit output layer |
+| NPU, decode | RMSNorm, residual additions, the convolutions in front of the Gated DeltaNets, and RoPE |
+| CPU (AVX-512) | Embedding lookup, the KV cache, and the recomputation of the largest logits |
+| CPU, decode | The input projection of the MTP layer |
+| CPU, prefill | RMSNorm, residual additions, convolutions, RoPE, and the coefficients of the state updates |
+
+### Decode
+
+- As with the other models, one run computes two consecutive tokens with 16 cores each and covers all layers and the output layer.
+- In each set, eight cores compute the Gated DeltaNets and the other eight the attention. The matrix products, the feed-forward blocks and the output layer run on all 16. A program with both the Gated DeltaNet and the attention would not fit in the 16 KB of program memory of a core.
+- The states are float32 values and take 50 MB. They are part of the weight streams, and the cores write them back in the same run. While a core computes the products of a state with the new keys and queries, it adds the update of the previous run. A run therefore reads and writes every state only once, also for two tokens.
+- The host tells the cores how many tokens of the previous run were accepted. The update of a rejected token is left out.
+- Two cores share one of the 4 key and value heads. Each reads every other block of 32 positions and computes all four query heads for them. A block takes 27,648 bytes.
+
+### Multi-token prediction
+
+Qwen3.5-4B includes a multi-token prediction (MTP) layer that predicts the token after the next one. HIJU always uses it. The layer has attention and a feed-forward block, and shares the output layer with the model.
+
+- `Engine.guesses()` returns one prediction. `Engine.follow()` computes it together with the current token and accepts it if it matches the drawn token.
+- The layer runs on the NPU in the xclbin for decode. The CPU computes its input, a projection from the embedding of the next token and the last residual. A prediction takes 4 ms.
+- Prefill also computes the keys and values of this layer, so its predictions use the whole prompt.
+- After a rejected prediction, the engine removes its keys and values. A wrong prediction does not affect later logits.
+
+### Prefill
+
+- The program processes units of 256 tokens. A layer takes four runs: the input projections, the state updates or the attention, the output projection, and the feed-forward block. Up to 4 units at different steps are in progress.
+- The NPU updates the states for 8 tokens at a time. The CPU computes 8 × 8 matrices that turn the products of the state before these tokens into the outputs of all 8 tokens and the new state.
+- A run always computes a full unit. Prompts of 9 to 256 tokens therefore take about the same time. Decode processes the last two tokens, and all tokens of shorter prompts.
+
+### Weights with more than 4 bits
+
+The GGUF file stores the output projections of the Gated DeltaNets as Q5_K and `ffn_down` of the first four layers as Q4_1. The engine represents each of these matrices as the sum of two 4-bit matrices. For the Q5_K matrices, the relative L2 error of this approximation is 0.004.
+
 ## Context reuse
 
 `Engine.read()` compares its argument with the tokens in the context and processes only the tokens after the common prefix. If the context continues differently, the engine returns to the end of the previous `read()`.
@@ -171,7 +212,9 @@ The KV cache needs no copy for this, because entries before the restored positio
 
 Qwen3-1.7B has no convolution, so `read()` returns to the end of the common prefix.
 
-The chat template of both models removes the reasoning from earlier answers. With reasoning enabled, the engine processes the previous answer again without it.
+The states of the Gated DeltaNets in Qwen3.5-4B cannot go back to an earlier position. The engine keeps the states at the end of the last prefill, and `read()` returns to this position or starts again. In prompts with more than 256 tokens, prefill stops before the tokens that open the answer, because they are not part of the context of the next question.
+
+The chat templates of all models remove the reasoning from earlier answers. With reasoning enabled, the engine processes the previous answer again without it.
 
 ## Error detection
 
@@ -188,6 +231,9 @@ After a failed memory access, the NPU can return wrong results while XRT reports
 | Decode: output projection of the attention | All rows of the same layer | 0.006 (Qwen3-1.7B: 0.009) | 0.03 |
 | Output layer | All rows | 0.010 | 0.04 |
 | Output layer of `Engine.follow()` | All rows for one token | 0.006 | 0.02 |
+| Qwen3.5-4B, prefill: keys and values of the attention layers | All rows for one token of each unit | 0.048 | 0.12 |
+| Qwen3.5-4B, decode: keys and values of the attention layers | All rows | 0.011 | 0.03 |
+| Qwen3.5-4B, output layer | All rows | 0.007 | 0.04 |
 
 Errors are relative to the typical size of the sum. The largest values of prefill and `Engine.follow()` come from 8,096 prompts of JMMLU, GSM8K and other questions with LFM3-1.7B. Those of decode and the output layer come from 5,400 runs with contexts of up to 3,600 tokens. The values for Qwen3-1.7B come from 21,168 comparisons in decode and 18,004 in prefill, with contexts of up to 3,500 tokens.
 
@@ -195,7 +241,7 @@ In decode, the attention and its output projection are compared for one layer in
 
 If an error exceeds its limit or a run fails, `Engine` opens the NPU again, processes the tokens in the context again and repeats the call, up to twice. `Engine.recovered` counts these recoveries.
 
-In a test that shifted the weights of one pair of cores in decode, the first forward pass detected all 32 cases. After recovery, the next 24 tokens were identical to those without the error in every case. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the first run when all layers were affected. When only one layer was affected, it took 3 to 9 runs in three cases with LFM3-1.7B, and 28 and 38 runs in two cases with Qwen3-1.7B. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode, the projections of the short convolutions and the feed-forward blocks are not verified. In prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
+In a test that shifted the weights of one pair of cores in decode, the first forward pass detected all 32 cases. After recovery, the next 24 tokens were identical to those without the error in every case. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the first run when all layers were affected. When only one layer was affected, it took 3 to 9 runs in three cases with LFM3-1.7B, and 28 and 38 runs in two cases with Qwen3-1.7B. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode, the projections of the short convolutions and the feed-forward blocks are not verified. With Qwen3.5-4B, the products and states of the Gated DeltaNets, the attention and the feed-forward blocks are not verified directly, and a recovery takes about 5 s. In prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
 
 ## Numerics
 
@@ -203,11 +249,11 @@ In a test that shifted the weights of one pair of cores in decode, the first for
 - The output layer for the NPU is quantized from Q6_K to four levels (−1.5, −0.5, 0.5, 1.5) times a scale for every 64 values, which is their root mean square. The recomputation on the CPU uses the Q6_K values unchanged.
 - Decode converts a 4-bit weight `q` to the bfloat16 value `128 + q` by combining it with `0x4300`. A correction from the sum of the inputs removes the offset.
 - Decode rounds the inputs of matrix products to bfloat16. Prefill with up to 64 tokens represents them as the sum of two bfp16 values, which share an exponent among 8 values and have 8-bit mantissas. Prefill with more than 64 tokens uses one bfp16 value, and the core rounds the products of the 4-bit weights and their scales to bfp16. All of them accumulate in float32.
-- The scales of the 4-bit weights are bfloat16 values with 8 significant bits. Almost all scales in the GGUF file of LFM3-1.7B fit in this format. Those of Qwen3-1.7B have up to 11 significant bits and are rounded.
+- The scales of the 4-bit weights are bfloat16 values with 8 significant bits. Almost all scales in the GGUF file of LFM3-1.7B fit in this format. Those of Qwen3-1.7B and Qwen3.5-4B have up to 11 significant bits and are rounded.
 - The attention on the NPU uses bfp16 for queries, keys, values and attention weights. In the values, 8 consecutive positions share an exponent. In decode, the keys and values of LFM3-1.7B and the keys of Qwen3-1.7B are sums of two bfp16 values. The exponential function of the softmax and the sigmoid of the feed-forward gates use a float32 polynomial in decode, and bfloat16 instructions of the core in prefill with more than 64 tokens.
 - Products of two float32 values are split into high and low bfloat16 parts.
 
-When it loads a model, the engine compares every stage of the first NPU run of prefill with up to 64 tokens, every stage of some layers in decode, and the output layer with a float32 computation on the CPU. With LFM3-1.7B, it compares 7 of the 24 layers. It stops with an error if the relative L2 error reaches 0.01, or 0.1 for the attention with its output projection. It also runs both prefill programs with the same 96 tokens and compares the values of the last attention layer, with a limit of 0.1.
+When it loads LFM3-1.7B or Qwen3-1.7B, the engine compares every stage of the first NPU run of prefill with up to 64 tokens, every stage of some layers in decode, and the output layer with a float32 computation on the CPU. With LFM3-1.7B, it compares 7 of the 24 layers. It stops with an error if the relative L2 error reaches 0.01, or 0.1 for the attention with its output projection. It also runs both prefill programs with the same 96 tokens and compares the values of the last attention layer, with a limit of 0.1.
 
 ## Accuracy
 
@@ -222,13 +268,13 @@ When it loads a model, the engine compares every stage of the first NPU run of p
 | `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
 | Prefill, then decode | 195 positions from the end of the prompts with 19–30 tokens | 195 / 195 | 0.0010 | 0.23 |
 | Prefill, then decode | 41 positions from the end of the prompt with 442 tokens | 41 / 41 | 0.0052 | 0.21 |
-| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 80 / 80 | 0.0041 | 0.18 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.0055 | 0.15 |
 
 Errors are medians per prompt. Most of the error of all logits comes from the approximation of the logits that are not recomputed. It uses 2-bit weights of the output layer, and 4-bit weights in `Engine.follow()` and at the end of a prefill with 66 tokens or more.
 
-Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. The largest error of the 50 largest logits is 0.010 with the 442-token prompt and 0.050 in the context of 4,000 tokens.
+Prefill with more than 64 tokens is less accurate than with up to 64 tokens, because the inputs of its matrix products have 8-bit mantissas. The largest error of the 50 largest logits is 0.010 with the 442-token prompt and 0.025 in the context of 4,000 tokens.
 
-The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 8 differences with decode only are in the 442-token prompt. The reference logits of the two tokens differ by at most 0.40. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
+The prefill test first processes other tokens and returns to a saved state, which covers context reuse. All 8 differences with decode only are in the 442-token prompt. The reference logits of the two tokens differ by at most 0.40, and by at most 0.089 at the two positions in the context of 4,000 tokens. In that prompt, rounding only the inputs of matrix products to bfloat16 in transformers changes the argmax at 7 positions, with a median relative L2 error of 0.0039.
 
 ### Qwen3-1.7B
 
@@ -239,11 +285,28 @@ The prefill test first processes other tokens and returns to a saved state, whic
 | Decode only | 232 generated tokens | 232 / 232 | | |
 | Decode only | All 921 positions | 918 / 921 | | 0.24–0.41 (every 8th position) |
 | `Engine.follow()` | 232 generated tokens, passed as predictions | 232 / 232 | | |
-| Prefill, then decode | 195 positions from the end of the prompts with 19–29 tokens | 195 / 195 | 0.0044–0.0064 | 0.23 |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–29 tokens | 195 / 195 | 0.0044–0.0063 | 0.23 |
 | Prefill, then decode | 41 positions from the end of the prompt with 621 tokens | 41 / 41 | 0.025 | 0.24 |
-| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 79 / 80 | 0.013 | 0.27 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 80 / 80 | 0.0068 | 0.20 |
 
-At the four positions with a different argmax, the reference logits of the two tokens differ by at most 0.052. The largest error of the 50 largest logits is 0.052 with the 621-token prompt and 0.12 in the context of 4,000 tokens.
+At the three positions with a different argmax, the reference logits of the two tokens differ by at most 0.0031. The largest error of the 50 largest logits is 0.052 with the 621-token prompt and 0.060 in the context of 4,000 tokens.
+
+### Qwen3.5-4B
+
+`check_model.py qwen3.5` uses the Qwen3.5 layers of transformers and four prompts of 19 to 590 tokens. The reference has the Q5_K and Q4_1 weights of the GGUF file. The predictions of the MTP layer are not used, and `Engine.follow()` receives one token of the answer at a time as the prediction.
+
+| Processing | Positions | Same argmax | Relative L2 error of the 50 largest logits | Relative L2 error of all logits |
+|---|---|---:|---:|---:|
+| Decode only | 232 generated tokens | 232 / 232 |  |  |
+| Decode only | All 886 positions | 876 / 886 |  | 0.28–0.38 (every 8th position) |
+| `Engine.follow()` | 232 generated tokens, passed as predictions | 231 / 232 |  |  |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–25 tokens | 194 / 195 | 0.0026–0.0041 | 0.27–0.29 |
+| Prefill, then decode | 41 positions from the end of the prompt with 590 tokens | 41 / 41 | 0.006 | 0.30 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 79 / 80 | 0.007 | 0.32 |
+
+At 10 of the 12 positions with a different argmax, the reference logits of the two tokens differ by at most 0.73. The differences at the other two are 1.3 and 3.3. Both are spaces behind a colon in the table of the 590-token prompt, where the logits are sensitive to rounding. In six runs of transformers with simulated rounding errors of a similar size, the argmax changed at 9 to 18 of the first 556 positions of this prompt. It changed at these two positions in five and two of the runs.
+
+The largest error of the 50 largest logits is 0.016 with the 590-token prompt and 0.32 in the context of 4,000 tokens.
 
 ### Benchmarks with LFM3-1.7B
 
@@ -357,3 +420,19 @@ We followed a prompt of about 725 tokens with two short questions. On the second
 ### Memory
 
 Loading the model with a context length of 4,096 reduced the free physical memory of the PC by 4.51 GB (10⁹ bytes).
+
+### Qwen3.5-4B
+
+The table shows the prompts of the [README](../README.md#qwen35-4b) with an answer of 200 tokens. Each value is the mean of an English and a Japanese prompt. A run includes the prediction of the MTP layer.
+
+| Input tokens | Tokens per run | Time per run (ms) | Decode speed (tok/s) | CPU load in prefill (cores) | CPU load in decode (cores) |
+|---|---:|---:|---:|---:|---:|
+| Question (23–25) | 1.73 | 38.2 | 45 | 3.0 | 0.27 |
+| Summary (128) | 1.73 | 37.9 | 46 | 2.2 | 0.27 |
+| Summary (512) | 1.78 | 38.0 | 47 | 4.4 | 0.28 |
+| Summary (1,024) | 1.78 | 38.2 | 47 | 5.2 | 0.26 |
+| Summary (3,000) | 1.81 | 39.1 | 46 | 5.8 | 0.24 |
+
+With context reuse, the first token of the answer to a short follow-up question took 0.21 to 0.23 s after conversations of 512 to 3,000 tokens. Without reuse, it took 0.34 s after 512 tokens and 1.39 s after 3,000. For these measurements, the NPU was in Default mode.
+
+Loading the model with a context length of 4,096 reduced the free physical memory by 8.0 GB.

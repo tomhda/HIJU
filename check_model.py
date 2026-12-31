@@ -5,7 +5,7 @@ MODEL: the name of a file in configs/. Otherwise LFM3-1.7B
 
 The errors are those of all logits and of the 50 largest ones.
 The prompts are read once token by token and once in batches. The batches start with a detour from which the engine goes back.
-The answers also go through follow() as guesses, up to 32 tokens at a time: the token it draws at every position is compared.
+The answers also go through follow() as guesses, up to 32 tokens at a time (2 with Qwen3.5-4B): the token it draws at every position is compared.
 A context of 4,000 tokens is read 100 tokens at a time and compared after each part and for 40 generated tokens."""
 import gc, json, sys, time
 from pathlib import Path
@@ -16,7 +16,7 @@ import gguf
 import numpy as np
 import torch
 from tokenizers import Tokenizer
-from lfm3 import Engine
+import lfm3 as lfm3_engine, qwen35 as qwen35_engine
 from models import MODELS, choose
 from shape import read
 
@@ -36,7 +36,11 @@ prompts = {
 
 
 def run_engine():
-    engine, runs = Engine(MODEL.local / "model.gguf", context=4096, build=MODEL.build), {}
+    if MODEL.guess:
+        engine = qwen35_engine.Engine(MODEL.local / "model.gguf", guess=None, context=4096, build=MODEL.build)
+    else:
+        engine = lfm3_engine.Engine(MODEL.local / "model.gguf", context=4096, build=MODEL.build)
+    append, together, runs = (engine.step, 2, {}) if MODEL.guess else (engine.prompt, 32, {})
     for name, (text, count) in prompts.items():
         engine.reset()
         ids, tops, kept = tok.encode(text, add_special_tokens=False).ids, [], {}
@@ -52,14 +56,14 @@ def run_engine():
                 ids.append(tops[-1])
         engine.reset()
         engine.read(ids[:prompt // 2])
-        engine.prompt(ids[prompt // 3:prompt // 2])
+        append(ids[prompt // 3:prompt // 2])
         batch = {prompt - 1: engine.read(ids[:prompt]).copy()} | {prompt + n: engine.step(i).copy() for n, i in enumerate(ids[prompt:])}
         engine.reset()
         engine.read(ids[:prompt])
         drawn = []
         while prompt + len(drawn) < len(ids):
             at = prompt + len(drawn)
-            drawn += engine.follow(ids[at], ids[at + 1:at + 32])
+            drawn += engine.follow(ids[at], ids[at + 1:at + together])
         runs[name] = (prompt, ids, tops, kept, batch, drawn)
         print(name, prompt, len(ids) - prompt, repr(tok.decode(ids[prompt:], skip_special_tokens=False))[:160], flush=True)
     source = (ROOT / "engine/engine.cpp").read_text(encoding="utf-8")
@@ -73,8 +77,9 @@ def run_engine():
     return runs
 
 
-def lfm3():
-    """What compare() needs: the number of layers, layer(l) with the names of its weights, inputs(h) for the layers, and the last norm."""
+def lfm3(get):
+    """What compare() needs: the number of layers, layer(l) without its weights, weights(l), inputs(h) for the layers, and the last norm.
+    get(name): a tensor of the GGUF file"""
     from transformers.models.lfm3 import modeling_lfm3 as hf
     from transformers.models.lfm3.configuration_lfm3 import Lfm3Config
     kinds = [{"c": "conv", "s": "sliding_attention", "f": "full_attention"}[k] for k in SHAPE.layers]
@@ -84,13 +89,16 @@ def lfm3():
     cfg._attn_implementation = "eager"
     rotary = hf.Lfm3RotaryEmbedding(cfg)
 
-    def layer(l):
+    def weights(l):
         names = {"operator_norm": "attn_norm", "post_operator_norm": "post_attention_norm", "ffn_norm": "ffn_norm", "post_ffn_norm": "post_ffw_norm",
                  "feed_forward.w1": "ffn_gate", "feed_forward.w3": "ffn_up", "feed_forward.w2": "ffn_down"}
         names |= ({"conv.conv": "shortconv.conv", "conv.in_proj": "shortconv.in_proj", "conv.out_proj": "shortconv.out_proj"} if kinds[l] == "conv" else
                   {"self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm", "self_attn.o_proj": "attn_output", "self_attn.g_proj": "attn_gate",
                    **{f"self_attn.{c}_proj": f"attn_{c}" for c in "qkv"}})
-        return hf.Lfm3DecoderLayer(cfg, l), names
+        sd = {f"{a}.weight": get(f"blk.{l}.{b}.weight") for a, b in names.items()}
+        if kinds[l] == "conv":
+            sd["conv.conv.weight"] = sd["conv.conv.weight"][:, None]
+        return sd
 
     def inputs(h):
         n = h.shape[1]
@@ -101,10 +109,10 @@ def lfm3():
             mask = torch.zeros(n, n).masked_fill((far < 0) | (far >= w), -torch.inf)[None, None]
             kinds_of[k] = dict(attention_mask=mask, position_embeddings=rotary(h, where, k))
         return lambda l: kinds_of[kinds[l]]
-    return len(kinds), layer, inputs, hf.Lfm3RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps)
+    return len(kinds), lambda l: hf.Lfm3DecoderLayer(cfg, l), weights, inputs, filled(hf.Lfm3RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps), get("output_norm.weight"))
 
 
-def qwen3():
+def qwen3(get):
     from transformers.models.qwen3 import modeling_qwen3 as hf
     from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
     cfg = Qwen3Config(**NUMBERS, num_hidden_layers=len(SHAPE.layers), rms_norm_eps=SHAPE.norm_eps, rope_parameters={"rope_type": "default", "rope_theta": SHAPE.rope_theta},
@@ -118,7 +126,47 @@ def qwen3():
         n = h.shape[1]
         extra = dict(attention_mask=torch.full((n, n), -torch.inf).triu(1)[None, None], position_embeddings=rotary(h, torch.arange(n)[None]))
         return lambda l: extra
-    return len(SHAPE.layers), lambda l: (hf.Qwen3DecoderLayer(cfg, l), names), inputs, hf.Qwen3RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps)
+    return (len(SHAPE.layers), lambda l: hf.Qwen3DecoderLayer(cfg, l), lambda l: {f"{a}.weight": get(f"blk.{l}.{b}.weight") for a, b in names.items()}, inputs,
+            filled(hf.Qwen3RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps), get("output_norm.weight")))
+
+
+def qwen35(get):
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    kinds = [{"d": "linear_attention", "f": "full_attention"}[k] for k in SHAPE.layers]
+    cfg = Qwen3_5TextConfig(**NUMBERS, num_hidden_layers=len(kinds), layer_types=kinds, rms_norm_eps=SHAPE.norm_eps, tie_word_embeddings=True,
+                            rope_parameters={"rope_type": "default", "rope_theta": SHAPE.rope_theta, "partial_rotary_factor": SHAPE.partial_rotary_factor})
+    cfg._attn_implementation = "eager"
+    rotary = hf.Qwen3_5TextRotaryEmbedding(cfg)
+    # The value heads 2 k and 2 k + 1 of the official layer belong to key head k. They are heads k and k + 16 of the file.
+    order = torch.arange(32).view(2, 16).T.reshape(-1)
+    heads = lambda t: t.view(32, -1, *t.shape[1:])[order].reshape(t.shape)
+    values = lambda t: torch.cat([t[:4096], heads(t[4096:])])  # behind the queries and keys
+
+    def weights(l):
+        part = lambda name: get(f"blk.{l}.{name}")
+        # These norms add 1 to their weights.
+        sd = {"input_layernorm.weight": part("attn_norm.weight") - 1, "post_attention_layernorm.weight": part("post_attention_norm.weight") - 1}
+        sd |= {f"mlp.{a}_proj.weight": part(f"ffn_{a}.weight") for a in ("gate", "up", "down")}
+        if kinds[l] == "full_attention":
+            sd |= {f"self_attn.{a}_proj.weight": part(f"attn_{b}.weight") for a, b in (("q", "q"), ("k", "k"), ("v", "v"), ("o", "output"))}
+            return sd | {f"self_attn.{a}_norm.weight": part(f"attn_{a}_norm.weight") - 1 for a in "qk"}
+        delta = {"in_proj_qkv.weight": values(part("attn_qkv.weight")), "conv1d.weight": values(part("ssm_conv1d.weight"))[:, None], "in_proj_z.weight": heads(part("attn_gate.weight")),
+                 "in_proj_a.weight": heads(part("ssm_alpha.weight")), "in_proj_b.weight": heads(part("ssm_beta.weight")), "A_log": heads((-part("ssm_a")).log()),
+                 "dt_bias": heads(part("ssm_dt.bias")), "norm.weight": part("ssm_norm.weight"), "out_proj.weight": heads(part("ssm_out.weight").T).T}
+        return sd | {f"linear_attn.{a}": t.contiguous() for a, t in delta.items()}
+
+    def inputs(h):
+        n = h.shape[1]
+        where = torch.arange(n)[None]
+        mask, positions = torch.full((n, n), -torch.inf).triu(1)[None, None], rotary(h, where[None])
+        return lambda l: dict(attention_mask=mask if kinds[l] == "full_attention" else None, position_embeddings=positions, position_ids=where)
+    return len(kinds), lambda l: hf.Qwen3_5DecoderLayer(cfg, l), weights, inputs, filled(hf.Qwen3_5RMSNorm(SHAPE.hidden_size, SHAPE.norm_eps), get("output_norm.weight") - 1)
+
+
+def filled(norm, weight):
+    norm.weight = torch.nn.Parameter(weight)
+    return norm
 
 
 @torch.inference_mode()
@@ -126,23 +174,19 @@ def compare(runs):
     file = gguf.GGUFReader(MODEL.local / "model.gguf")
     tensors = {t.name: t for t in file.tensors}
     get = lambda n: torch.from_numpy(np.array(gguf.dequantize(tensors[n].data, tensors[n].tensor_type), np.float32))
-    count, make, inputs, norm = {"lfm3": lfm3, "qwen3": qwen3}[SHAPE.architecture]()
+    count, make, weights, inputs, norm = {"lfm3": lfm3, "qwen3": qwen3, "qwen35": qwen35}[SHAPE.architecture](get)
     table = get("token_embd.weight")
     states = {name: table[ids][None] for name, (_, ids, *_) in runs.items()}
     extra = {name: inputs(h) for name, h in states.items()}
     for l in range(count):
         with torch.device("meta"):
-            layer, names = make(l)
-        sd = {f"{a}.weight": get(f"blk.{l}.{b}.weight") for a, b in names.items()}
-        if "conv.conv.weight" in sd:
-            sd["conv.conv.weight"] = sd["conv.conv.weight"][:, None]
-        layer.load_state_dict(sd, assign=True)  # strict: every weight of the official layer must be filled
+            layer = make(l)
+        layer.load_state_dict(weights(l), assign=True)  # strict: every weight of the official layer must be filled
         layer.eval()
         for name in states:
             states[name] = layer(states[name], **extra[name](l))
-        del layer, sd
+        del layer
         gc.collect()
-    norm.weight = torch.nn.Parameter(get("output_norm.weight"))
     report = {}
     for name, (prompt, ids, tops, kept, batch, drawn) in runs.items():
         h = norm(states[name][0])
