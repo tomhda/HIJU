@@ -7,6 +7,7 @@ read the same weights at once, and wait for each other in every part. The loop o
 import sys
 A, B, ST, X, MV, V, LNG = range(7)
 MEET = 12                                                          # cycles from the signal for the other core to the wait for its one
+APART = 4                                                          # cycles between two lock instructions, see LCKREQ in AIE2PGenSchedule.td of llvm-aie. The assembler does not check it
 PERIOD, PARTS, JOBS = 32, 4, 5                                     # PERIOD: of the loop inside a part. JOBS: enough to see the steady state
 IDLE = "nopa", "nopb", "nops", "nopx", "nopm", "nopv"
 X_POP, X_FILL = "vlda.pop.576 ex{}, [p0, lf0, r24]", "vlda.fill.512 [p0, lf0, r24]"
@@ -107,14 +108,20 @@ def products(name):
     row = lambda c: bundle(table.get(c, {}))
     same = lambda c: all(row(origin + i) == row(origin + i + PERIOD * k) for i in range(c, c + PERIOD) for k in (1, 2))
     loop = [next(c for c in range(at(n) - 1, at(n) + PERIOD) if same(c)) for n in range(PARTS + 1)]   # where the inner loops start
+    locks = []
     inside = lambda c: any(c0 <= c < c0 + 3 * PERIOD for c0 in loop)
 
     def place(text, slot, low, high, own=False):
         """In the first cycle from low to high that is free in every job and not in an inner loop. own: also a part of the head of the first job."""
+        lock = text[:3] in ("acq", "rel")
         taken = {X, MV, LNG} if slot == LNG else {slot, LNG} if slot in (X, MV) else {slot}
         for c in range(low, high + 1):
             cells = {job: table.setdefault(job * period + c, {}) for job in range(-1, JOBS + 1)}
+            if lock and any(min((c - k) % period, (k - c) % period) < APART for k in locks):
+                continue
             if not inside(c) and not any(cell.keys() & taken for cell in cells.values()):
+                if lock:
+                    locks.append(c)
                 for job, cell in cells.items():
                     cell[slot] = text, job if own else None
                 return c
@@ -160,7 +167,7 @@ def products(name):
              "lda r18, [p0], #0x4", "lda r20, [p0], #0x4", "lda r22, [p0], #0x4", "lda r26, [p0], #0x4", "lda r28, [p0], #0x4",
              "mov r4, p1", "mov r5, p2"] + ["nop"] * 4 + [
              "mov p5, p0", "mov p0, r18", "mov p2, r20", "mov p3, r20",
-             f"movxm ls, #.L{name}0", f"movxm le, #.L{name}0_end", "acq r26, r27", "add.nc lc, r0, #0x0", "rel r7, r16"] + ["nop"] * (MEET - 1) + ["acq r6, r27", ".p2align 4"] + head
+             f"movxm ls, #.L{name}0", f"movxm le, #.L{name}0_end", "acq r26, r27", "add.nc lc, r0, #0x0"] + ["nop"] * (APART - 2) + ["rel r7, r16"] + ["nop"] * (MEET - 1) + ["acq r6, r27", ".p2align 4"] + head
     starts = {origin + loop[n]: n for n in range(PARTS)}
     c = begin
     while c < begin + period:
