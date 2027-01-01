@@ -24,7 +24,7 @@ guess = ["https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc483
 tokenizer = ["https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/tokenizer.json",
              "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"]
 # The archive with the kernels and engine.dll in the release
-prebuilt = ["HIJU-Qwen3.5-4B-win-x64.zip", "0a972346fb4db1e7482ac466ad9a519c7365ab2d5a56e24cb735f9886d931cdd"]
+prebuilt = ["HIJU-Qwen3.5-4B-win-x64.zip", "6aa8149e3c3aaacb0c9502635e42e3d69343526ac609ac6be13b234099c3f4ba"]
 
 [chat]
 stops = [248046, 248044]                   # the tokens that end an answer

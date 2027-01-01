@@ -13,7 +13,7 @@ from models import MODELS, choose
 
 ROOT = Path(__file__).resolve().parent
 LOCAL = ROOT / "local"
-VERSION = "v0.4.0"
+VERSION = "v0.5.0"
 RELEASE = "release.txt"  # in the build folder of a model: where its files came from
 
 

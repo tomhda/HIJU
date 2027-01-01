@@ -264,14 +264,14 @@ At the three positions with a different argmax, the reference logits of the two 
 |---|---|---:|---:|---:|
 | Decode only | 232 generated tokens | 232 / 232 |  |  |
 | Decode only | All 886 positions | 876 / 886 |  | 0.28–0.38 (every 8th position) |
-| `Engine.follow()` | 232 generated tokens, passed as predictions | 231 / 232 |  |  |
-| Prefill, then decode | 195 positions from the end of the prompts with 19–25 tokens | 194 / 195 | 0.0026–0.0041 | 0.27–0.29 |
+| `Engine.follow()` | 232 generated tokens, passed as predictions | 230 / 232 |  |  |
+| Prefill, then decode | 195 positions from the end of the prompts with 19–25 tokens | 194 / 195 | 0.0028–0.0041 | 0.27–0.29 |
 | Prefill, then decode | 41 positions from the end of the prompt with 590 tokens | 41 / 41 | 0.006 | 0.30 |
-| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 79 / 80 | 0.007 | 0.32 |
+| Prefill, 100 tokens at a time | Every 100th position up to 4,000, and 40 generated tokens | 78 / 80 | 0.008 | 0.32 |
 
-At 10 of the 12 positions with a different argmax, the reference logits of the two tokens differ by at most 0.73. The differences at the other two are 1.3 and 3.3. Both are spaces behind a colon in the table of the 590-token prompt, where the logits are sensitive to rounding. In six runs of transformers with simulated rounding errors of a similar size, the argmax changed at 9 to 18 of the first 556 positions of this prompt. It changed at these two positions in five and two of the runs.
+At 12 of the 14 positions with a different argmax, the reference logits of the two tokens differ by at most 0.73. The differences at the other two are 1.3 and 3.3. Both are spaces behind a colon in the table of the 590-token prompt, where the logits are sensitive to rounding. In six runs of transformers with simulated rounding errors of a similar size, the argmax changed at 9 to 18 of the first 556 positions of this prompt. It changed at these two positions in five and two of the runs.
 
-The largest error of the 50 largest logits is 0.016 with the 590-token prompt and 0.32 in the context of 4,000 tokens.
+The largest error of the 50 largest logits is 0.016 with the 590-token prompt and 0.34 in the context of 4,000 tokens.
 
 ### H2O-Lightning-4B
 

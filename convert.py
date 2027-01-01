@@ -6,7 +6,7 @@ MODEL: the folder with the files of https://huggingface.co/h2oai/h2o-lightning-4
     SOURCE, PROGRAMS: the folders of the source code and of the programs of llama.cpp (tested: b13024). Needs 12 GB of disk space while it runs.
 --pictures: makes vision.safetensors, the vision tower with 8-bit weights.
     FOLDER: pictures like those the model will see (tested: 12 screenshots). They are scaled and cut to 1280 x 800.
-    Before this step: python build.py h2o
+    Before this step: python download.py h2o, or python build.py h2o
 More packages: pip install -r requirements-check.txt -r requirements-h2o.txt"""
 import argparse
 import os
