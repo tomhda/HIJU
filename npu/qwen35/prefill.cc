@@ -98,14 +98,17 @@ INLINE aie::mask<64> visible(int d) {
   else low = high = d > 0 ? 0xffffffff : 0;
   return aie::mask<64>::from_uint32(low, high);
 }
-// 32 tokens and 32 keys. to = 2^(query * key), sums += to. The host has scaled the queries.
+// 32 tokens and 32 keys. to = 2^(query * key - kLess), sums += to. The host has scaled the queries, and it divides by the sums. The largest query * key of a token
+// was between -9 and 40 with texts, and up to 139 in a model for pictures with the same layers. kLess keeps both within the range of a float.
+constexpr float kLess = 48;
 NOINLINE void weigh(const int32 *q, const int32 *const *k, int32 *to, float *sums, int d, const void *ones) {
   float *const score = sums + 256;
   const T one = get(ones);
   In queries((const bfp16ebs8 *)q);
   Out out((bfp16ebs8 *)to);
   for (int t = 0; t < 4; t++, d += 8) {
-    A64 s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0, s3 = s0;
+    A64 s0, s1, s2, s3;
+    s0.from_vector(aie::broadcast<float, 64>(-kLess)), s1 = s0, s2 = s0, s3 = s0;
     for (int half = 0; half < 2; half++) {
       In keys((const bfp16ebs8 *)k[half]);
       for (int i = 0; i < 16; i++) chess_prepare_for_pipelining {
