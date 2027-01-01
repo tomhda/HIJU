@@ -23,7 +23,8 @@ CONVERT = """
 import runpy, sys
 source = sys.argv[1]
 sys.path[:0] = [source, source + "/gguf-py"]
-import conversion.qwen
+import conversion.base, conversion.qwen
+conversion.base.ModelBase.load_hparams_guess = staticmethod(lambda folder: None)  # as Qwen3.5: llama.cpp has a model class of its own for the files of the shim
 conversion.qwen.Qwen3_5TextModel._SHARED_INPUT_MERGES = ()         # HIJU reads the matrices of a layer one by one
 sys.argv = ["convert_hf_to_gguf.py", *sys.argv[2:]]
 runpy.run_path(source + "/convert_hf_to_gguf.py", run_name="__main__")

@@ -1,6 +1,6 @@
 # HIJU
 
-HIJU (飛鷲, "soaring eagle") is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF), [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF) and [Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF), and loads Q4_0 GGUF files directly.
+HIJU (飛鷲, "soaring eagle") is a language model inference engine for AMD Ryzen AI NPUs (XDNA 2). It currently supports [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF), [Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF) and [Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF), and loads Q4_0 GGUF files directly. It also runs [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b), a decision model for questions about text and images, including its vision encoder.
 
 [日本語](docs/ja/README.md) · [How it works](docs/how-it-works.md)
 
@@ -107,12 +107,35 @@ The first line in each cell includes both prompt processing and generation. The 
 - FastFlowLM also has `qwen3.5-dflash2:4b`, a version with a draft model. It did not complete the benchmark on our PC because of NPU timeouts.
 - Average CPU usage of HIJU during decode was 0.2 to 0.3 cores.
 
+### H2O-Lightning-4B
+
+These benchmarks ran on the same processor through the official API server of the model, with the NPU in Default mode. The comparison is our [port of the model](https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu) that uses Ryzen AI Software 1.9.0.
+
+**Response time**
+
+| Request | HIJU | Ryzen AI Software |
+|---|---:|---:|
+| 12 questions about a 1280×800 screenshot | **0.85 s** | 4.96 s |
+| 3 or 4 bounding boxes in a 1280×800 or 1920×1080 screenshot | **3.99 s** | 16.9 s |
+
+Each value is the median time per request for screenshots of 11 public web pages. The port ran in its mode 5 for the questions and with its default settings for the boxes.
+
+**Accuracy**
+
+| Test | HIJU | Ryzen AI Software | BF16<br>CPU |
+|---|---:|---:|---:|
+| Correct answers | 1,083 / 1,105 | 1,081 / 1,105 | 1,086 / 1,105 |
+| Bounding boxes with IoU ≥ 0.5 | 49 / 54 | 50 / 54 | 50 / 54 |
+| Mean IoU | 0.847 | 0.845 | 0.859 |
+
+The 1,105 questions cover 22 screenshots of these pages and 78 unpublished screenshots of office and IT tools. The bounding boxes are for 54 elements in the 22 screenshots. BF16 is the official model in PyTorch. All three configurations read the prompt with causal attention.
+
 [Performance by input length and task, including CPU usage](docs/how-it-works.md#performance) · [Accuracy against transformers](docs/how-it-works.md#accuracy)
 
 ## Requirements
 
 - Windows 11 on a processor with an XDNA 2 NPU. Tested on a Ryzen AI 7 PRO 350 with 32 GB of memory and NPU driver 32.0.20102.4480.
-- With the default context of 4,096 tokens, about 4.5 GB of free memory for LFM3-1.7B, 5.5 GB for Qwen3-1.7B and 8.0 GB for Qwen3.5-4B. `--draft` needs 0.6 GB more.
+- With the default context of 4,096 tokens, about 4.5 GB of free memory for LFM3-1.7B, 5.5 GB for Qwen3-1.7B, 8.0 GB for Qwen3.5-4B and 9.5 GB for H2O-Lightning-4B. `--draft` needs 0.6 GB more.
 - 64-bit Python 3.12.
 - [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) (x64).
 
@@ -145,6 +168,8 @@ For Qwen3.5-4B, download its weights, MTP layer, tokenizer and prebuilt files (3
 ```powershell
 .venv\Scripts\python download.py qwen3.5
 ```
+
+The setup of H2O-Lightning-4B is described in [Questions about text and images](#questions-about-text-and-images).
 
 ## Usage
 
@@ -201,6 +226,71 @@ For Qwen3-1.7B, create the engine with `Engine("local/qwen3/model.gguf", build="
 
 `check_model.py qwen3` checks Qwen3-1.7B, and `check_model.py qwen3.5` checks Qwen3.5-4B.
 
+## Questions about text and images
+
+[H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) answers yes/no, choice, score and bounding box questions about text and images. [`serve.py`](serve.py) runs the model on the NPU, and the official `h2o_lightning_shim.py` provides the API.
+
+### Convert the model
+
+The NPU kernels and the weights are created on your PC. This needs the [build tools](#build-from-source), about 25 GB of free disk space, and text and images for the calibration of the quantization.
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-build.txt -r requirements-check.txt -r requirements-h2o.txt
+.venv\Scripts\python build.py h2o
+.venv\Scripts\python download.py h2o
+.venv\Scripts\hf download h2oai/h2o-lightning-4b --revision ab3244739a970d21ab67125825efe3d20b111675 --local-dir local/h2o-lightning-4b
+git clone -c core.longpaths=true --depth 1 --branch b13024 https://github.com/ggml-org/llama.cpp local/llama.cpp
+```
+
+Extract `llama-b13024-bin-win-vulkan-x64.zip` from the [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases/tag/b13024) to `local/llama-b13024`. Then convert the weights, which takes about 15 minutes:
+
+```powershell
+.venv\Scripts\python convert.py local/h2o-lightning-4b --text calibration.txt --llama local/llama.cpp local/llama-b13024 --pictures screenshots
+```
+
+- `calibration.txt`: at least 40,000 tokens of text similar to your requests.
+- `screenshots`: a folder of images similar to those in your requests. We used 12 screenshots that are not part of the benchmarks.
+
+### Start the server
+
+```powershell
+.venv\Scripts\python serve.py
+```
+
+When it prints `ready`, start the shim in a second terminal:
+
+```powershell
+$env:SHIM_ATTENTION_MODE = "causal"
+.venv\Scripts\python local/h2o-lightning-4b/h2o_lightning_shim.py
+```
+
+### Send a request
+
+```python
+import base64, json, urllib.request
+
+with open("screen.png", "rb") as f:
+    screen = "data:image/png;base64," + base64.b64encode(f.read()).decode()
+request = {
+    "state": {"screen": screen},
+    "questions": {
+        "login": {"type": "noul", "instructions": "Is a sign-in form visible in `screen`?", "criteria": {"true": "yes", "false": "no"}},
+        "search": {"type": "box", "instructions": "the main search box in `screen`"},
+    },
+}
+call = urllib.request.Request("http://127.0.0.1:8741/v1/systemone", json.dumps(request).encode(), {"Content-Type": "application/json"})
+with urllib.request.urlopen(call) as reply:
+    print(json.dumps(json.load(reply)["answers"], indent=2))
+```
+
+`noul` is the yes/no question type of the API.
+
+The [model card](https://huggingface.co/h2oai/h2o-lightning-4b#the-api) describes the API. HIJU has these limits:
+
+- Attention is causal. The official default is two-way attention.
+- The state and one question must fit in 4,096 tokens. A 1280×800 image takes 1,000 tokens.
+- Each image size needs its own build. The model scales an image to multiples of 32 pixels and, with the default settings, to at most 1,638,400 pixels. `build.py h2o` covers the common screen sizes in [`configs/h2o.toml`](configs/h2o.toml), and `build.py h2o 1536x736` adds another one. The server rejects an image of any other size with HTTP 422.
+
 ## Build from source
 
 The build needs [Build Tools for Visual Studio](https://visualstudio.microsoft.com/downloads/) with the "Desktop development with C++" workload, and a folder whose path has only ASCII characters and no spaces.
@@ -214,4 +304,4 @@ The build needs [Build Tools for Visual Studio](https://visualstudio.microsoft.c
 
 ## License
 
-The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer of LFM3-1.7B are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE). [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) and its GGUF file by Unsloth are available under the Apache License 2.0. The same license applies to [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B), its [GGUF file](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) by Unsloth and the [GGUF file of its MTP layer](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) by ggml-org.
+The code is available under the [MIT License](LICENSE). [NOTICE](NOTICE) lists the third-party code in the prebuilt files. The weights, the draft model and the tokenizer of LFM3-1.7B are distributed by Liquid AI under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE). [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) and its GGUF file by Unsloth are available under the Apache License 2.0. The same license applies to [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B), its [GGUF file](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) by Unsloth and the [GGUF file of its MTP layer](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) by ggml-org, and to [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) by H2O.ai, which is based on Qwen3.5-4B.

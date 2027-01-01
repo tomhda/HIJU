@@ -2,7 +2,7 @@
 
 [Usage](../README.md) · [日本語](ja/how-it-works.md)
 
-This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b) and [Qwen3.5-4B](#qwen35-4b) describe the differences with the other models.
+This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b), [Qwen3.5-4B](#qwen35-4b) and [H2O-Lightning-4B](#h2o-lightning-4b) describe the differences with the other models.
 
 ## Division of work
 
@@ -40,6 +40,9 @@ In decode, one NPU run is a complete forward pass for two consecutive tokens. In
 | [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
 | [`npu/qwen35/`](../npu/qwen35), [`npu/qwen35_shape.py`](../npu/qwen35_shape.py) | AIE2P kernels, data movement and instruction streams for Qwen3.5-4B |
 | [`engine/qwen35.cpp`](../engine/qwen35.cpp), [`engine/qwen35_prefill.h`](../engine/qwen35_prefill.h), [`engine/qwen35_weights.h`](../engine/qwen35_weights.h), [`engine/qwen35.py`](../engine/qwen35.py) | Host side and Python binding for Qwen3.5-4B |
+| [`npu/vision/`](../npu/vision), [`engine/vision.cpp`](../engine/vision.cpp), [`engine/vision.py`](../engine/vision.py) | NPU programs, host side and Python binding for the vision encoder of H2O-Lightning-4B |
+| [`engine/h2o.py`](../engine/h2o.py), [`engine/boxes.py`](../engine/boxes.py), [`serve.py`](../serve.py) | Several questions in one prefill, bounding boxes and the HTTP server for H2O-Lightning-4B |
+| [`convert.py`](../convert.py), [`engine/vision_weights.py`](../engine/vision_weights.py) | Quantization of H2O-Lightning-4B |
 
 ## Decode
 
@@ -146,7 +149,7 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 | `vocab_size` | Multiple of 128, up to 161,280 | Multiple of 128, up to 184,320 |
 | Sliding window, convolution length | 256, 7 | – |
 
-The draft model requires the dimensions of LFM3-1.7B. The third architecture, `qwen35`, only accepts the dimensions of Qwen3.5-4B.
+The draft model requires the dimensions of LFM3-1.7B. The third architecture, `qwen35`, only accepts the dimensions of Qwen3.5-4B. [`configs/h2o.toml`](../configs/h2o.toml) uses it for the language model of H2O-Lightning-4B and lists the image sizes of the vision encoder under `[vision]`.
 
 [`configs/qwen3-0.6b.toml`](../configs/qwen3-0.6b.toml) describes Qwen3-0.6B. The release has no prebuilt files for it: `download.py qwen3-0.6b` downloads the weights, and `build.py qwen3-0.6b` builds the kernels and `engine.dll`.
 
@@ -204,6 +207,56 @@ Qwen3.5-4B includes a multi-token prediction (MTP) layer that predicts the token
 
 The GGUF file stores the output projections of the Gated DeltaNets as Q5_K and `ffn_down` of the first four layers as Q4_1. The engine represents each of these matrices as the sum of two 4-bit matrices. For the Q5_K matrices, the relative L2 error of this approximation is 0.004.
 
+## H2O-Lightning-4B
+
+[H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) is based on Qwen3.5-4B. It answers a question with the probabilities of the possible answers or with a bounding box. HIJU uses its [programs for Qwen3.5-4B](#qwen35-4b) for the language model and a separate NPU program for the vision encoder.
+
+| Device | Work |
+|---|---|
+| NPU | The whole vision encoder, and the same work in the language model as with Qwen3.5-4B |
+| CPU | Scaling of the image and order of its patches, the logits of the possible answers, and the JSON grammar of bounding boxes |
+
+The official shim builds the prompts and sends each question of a request separately. [`serve.py`](../serve.py) provides the parts of the vLLM API that the shim uses, and processes the questions that arrive together in one prefill.
+
+### Vision encoder
+
+The vision encoder has 24 layers with a hidden size of 1,024. It divides an image into patches of 16×16 pixels, and its merger turns 2×2 patches into one token. An image of 1280×800 pixels has 4,000 patches and 1,000 tokens.
+
+- An image takes 26 runs of one xclbin: the patch embedding, the 24 layers and the merger. All intermediate results stay in buffers of the NPU.
+- In a matrix product, a core holds the weights of 128 rows and 256 columns, and all patches pass through it. The four cores of a column add their sums over the cascade.
+- The attention covers all patches. For the first 4,096 queries, every core reads all keys. The remaining queries are processed 1,024 at a time, and the four cores of a column share the keys.
+- The instruction streams depend on the number of patches. `build.py` generates them for each image size.
+
+The weights, queries, keys and values are bfp16. [`engine/vision_weights.py`](../engine/vision_weights.py) reduces the quantization error in three ways:
+
+- All layers read the residual stream through a LayerNorm, so an orthogonal matrix can mix its channels without changing the result. The script groups channels that are large at the same patches by eight and multiplies each group by a Hadamard matrix.
+- The weights are rounded with GPTQ, adapted to groups of eight values with a shared exponent. The statistics come from the calibration images.
+- The biases compensate the mean of the remaining error.
+
+### Several questions in one prefill
+
+The prompts of a request start with the same text and image. The engine processes this shared prefix once.
+
+- The rest of each prompt is padded to a multiple of 8 tokens, and the questions are packed into the same units of 256 tokens.
+- The attention of a question covers the shared prefix and the tokens of this question.
+- The states of the Gated DeltaNets after the prefix stay unchanged in memory. For each question, the cores add the updates of its own preceding tokens.
+- The CPU computes the logits of the possible answers from the last residual and the Q6_K rows of the output layer. The output layer on the NPU is not used.
+- The engine keeps the last three prefixes. Later questions about the same image start after the prefix.
+
+A question can have up to 88 tokens after the prefix. If one is longer, the questions are processed one at a time.
+
+### Bounding boxes
+
+The shim requests a JSON object such as `{"bbox_2d": [120, 48, 310, 96]}` with coordinates from 0 to 1,000, and the probability that the element is visible. Both prompts are processed in the same prefill.
+
+- The engine copies the shared prefix to the context of the decoder and processes the rest of the prompt together with the constant start of the answer, `{"bbox_2d": [`. The decode program of Qwen3.5-4B generates the numbers.
+- Only tokens that continue a valid object are candidates.
+- A run computes two tokens. The second one is a prediction from the numbers so far and the syntax of the object, and is discarded if it is wrong. The MTP layer is not used.
+
+### Quantization
+
+`convert.py` quantizes the language model to Q4_0 with llama.cpp and an importance matrix from 80 chunks of 512 tokens. The output projections of the Gated DeltaNets are Q5_K, and the small projections for their coefficients α and β are Q8_0.
+
 ## Context reuse
 
 `Engine.read()` compares its argument with the tokens in the context and processes only the tokens after the common prefix. If the context continues differently, the engine returns to the end of the previous `read()`.
@@ -241,7 +294,7 @@ In decode, the attention and its output projection are compared for one layer in
 
 If an error exceeds its limit or a run fails, `Engine` opens the NPU again, processes the tokens in the context again and repeats the call, up to twice. `Engine.recovered` counts these recoveries.
 
-In a test that shifted the weights of one pair of cores in decode, the first forward pass detected all 32 cases. After recovery, the next 24 tokens were identical to those without the error in every case. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the first run when all layers were affected. When only one layer was affected, it took 3 to 9 runs in three cases with LFM3-1.7B, and 28 and 38 runs in two cases with Qwen3-1.7B. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode, the projections of the short convolutions and the feed-forward blocks are not verified. With Qwen3.5-4B, the products and states of the Gated DeltaNets, the attention and the feed-forward blocks are not verified directly, and a recovery takes about 5 s. In prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
+In a test that shifted the weights of one pair of cores in decode, the first forward pass detected all 32 cases. After recovery, the next 24 tokens were identical to those without the error in every case. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the first run when all layers were affected. When only one layer was affected, it took 3 to 9 runs in three cases with LFM3-1.7B, and 28 and 38 runs in two cases with Qwen3-1.7B. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode, the projections of the short convolutions and the feed-forward blocks are not verified. With Qwen3.5-4B, the products and states of the Gated DeltaNets, the attention and the feed-forward blocks are not verified directly, and a recovery takes about 5 s. The same applies to the language model of H2O-Lightning-4B. The results of its vision encoder are not verified; only a failed run leads to a recovery. In prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
 
 ## Numerics
 
@@ -307,6 +360,36 @@ At the three positions with a different argmax, the reference logits of the two 
 At 10 of the 12 positions with a different argmax, the reference logits of the two tokens differ by at most 0.73. The differences at the other two are 1.3 and 3.3. Both are spaces behind a colon in the table of the 590-token prompt, where the logits are sensitive to rounding. In six runs of transformers with simulated rounding errors of a similar size, the argmax changed at 9 to 18 of the first 556 positions of this prompt. It changed at these two positions in five and two of the runs.
 
 The largest error of the 50 largest logits is 0.016 with the 590-token prompt and 0.32 in the context of 4,000 tokens.
+
+### H2O-Lightning-4B
+
+The test set has 12 questions for each of 100 screenshots: 11 public web pages in two sizes, and 78 unpublished screenshots of office and IT tools. 1,105 of the 1,200 questions have a defined correct answer. BF16 is the official model in PyTorch on the CPU. The port is [h2o-lightning-4b-ryzen-ai-npu](https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu) with Ryzen AI Software 1.9.0. All configurations use causal attention.
+
+| Correct answers | HIJU | Port | BF16 |
+|---|---:|---:|---:|
+| Web pages, 1280×800 | 123 / 126 | 121 / 126 | 124 / 126 |
+| Web pages, 1920×1080 | 123 / 126 | 121 / 126 | 123 / 126 |
+| Office and IT tools | 837 / 853 | 839 / 853 | 839 / 853 |
+| All | 1,083 / 1,105 | 1,081 / 1,105 | 1,086 / 1,105 |
+
+HIJU gave the same answer as BF16 to 1,181 of the 1,200 questions.
+
+The bounding box test has 76 questions about the 22 screenshots of web pages: 54 about visible elements and 22 about elements that are not there. The reference boxes were drawn by hand. An answer without a box counts as an IoU of 0. The Brier score measures the probability that the element is visible; lower is better.
+
+| | HIJU | Port | BF16 |
+|---|---:|---:|---:|
+| IoU ≥ 0.5 | 49 / 54 | 50 / 54 | 50 / 54 |
+| Mean IoU | 0.847 | 0.845 | 0.859 |
+| Brier score | 0.019 | 0.033 | 0.020 |
+
+The next table compares the output of the vision encoder with a float32 computation for one screenshot of each size.
+
+| Image size | Relative L2 error per token, median | 90th percentile |
+|---|---:|---:|
+| 1280×800 | 4.4% | 9.9% |
+| 1536×736 | 4.8% | 15.3% |
+| 1568×736 | 5.4% | 22.8% |
+| 1696×960 | 7.9% | 27.4% |
 
 ### Benchmarks with LFM3-1.7B
 
@@ -436,3 +519,32 @@ The table shows the prompts of the [README](../README.md#qwen35-4b) with an answ
 With context reuse, the first token of the answer to a short follow-up question took 0.21 to 0.23 s after conversations of 512 to 3,000 tokens. Without reuse, it took 0.34 s after 512 tokens and 1.39 s after 3,000. For these measurements, the NPU was in Default mode.
 
 Loading the model with a context length of 4,096 reduced the free physical memory by 8.0 GB.
+
+### H2O-Lightning-4B
+
+The [README](../README.md#h2o-lightning-4b) describes the requests. The NPU was in Default mode, and all times include the official shim.
+
+| Request | Median time (s) |
+|---|---:|
+| 12 questions, web pages, 1280×800 | 0.85 |
+| 12 questions, web pages, 1920×1080 | 2.68 |
+| 12 questions, office and IT tools | 0.94 |
+| 3 or 4 bounding boxes, web pages, 1280×800 | 3.47 |
+| 3 or 4 bounding boxes, web pages, 1920×1080 | 4.27 |
+
+Of the 0.85 s for 12 questions, the vision encoder took 0.19 s and the prefill 0.59 s.
+
+The model scales a screenshot of 1920×1080 to 1696×960. If the highest probability of an answer is below 0.80, the shim asks again with the image at 1920×1088. This second pass is included in the times.
+
+The vision encoder took these times for an image, including the work of the CPU:
+
+| Image size | Tokens | Time (ms) |
+|---|---:|---:|
+| 1280×800 | 1,000 | 166 |
+| 1536×736 | 1,104 | 197 |
+| 1568×736 | 1,127 | 201 |
+| 1536×768 | 1,152 | 204 |
+| 1696×960 | 1,590 | 317 |
+| 1920×1088 | 2,040 | 415 |
+
+`serve.py` reduced the free physical memory by 9.5 GB.

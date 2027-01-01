@@ -1,6 +1,6 @@
 # HIJU
 
-HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)、[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)、[Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。
+HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)、[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)、[Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。文章や画像についての質問に答える判定モデル[H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b)も、ビジョンエンコーダを含めて動作します。
 
 [English](../../README.md) · [仕組み](how-it-works.md)
 
@@ -107,12 +107,35 @@ Ryzen AI 7 PRO 350（内蔵 GPU は Radeon 860M）で測定した。NPU の電�
 - FastFlowLM には、ドラフトモデルを使う `qwen3.5-dflash2:4b` もある。この PC では NPU のタイムアウトで停止し、測定を完了できなかった。
 - HIJU の生成中の平均 CPU 負荷は 0.2〜0.3 コアだった。
 
+### H2O-Lightning-4B
+
+同じ PC で、モデルに付属する公式の API サーバーを通して測定した。NPU の電源モードは Default。比較対象は、Ryzen AI Software 1.9.0 を使う自作の[移植版](https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu)。
+
+**応答時間**
+
+| リクエスト | HIJU | Ryzen AI Software |
+|---|---:|---:|
+| 1280×800 のスクリーンショットへの 12 問 | **0.85 秒** | 4.96 秒 |
+| 1280×800 または 1920×1080 のスクリーンショットのバウンディングボックス 3〜4 個 | **3.99 秒** | 16.9 秒 |
+
+表の値は、公開 Web ページ 11 種類のスクリーンショットでの、リクエスト 1 件の時間の中央値。移植版は、12 問ではモード 5、バウンディングボックスでは既定の設定を使った。
+
+**精度**
+
+| 項目 | HIJU | Ryzen AI Software | BF16<br>CPU |
+|---|---:|---:|---:|
+| 正解数 | 1,083 / 1,105 | 1,081 / 1,105 | 1,086 / 1,105 |
+| IoU が 0.5 以上のバウンディングボックス | 49 / 54 | 50 / 54 | 50 / 54 |
+| IoU の平均 | 0.847 | 0.845 | 0.859 |
+
+1,105 問は、これらのページのスクリーンショット 22 枚と、非公開の IT事務職系ツール画面 78 枚についての質問。バウンディングボックスは、22 枚の中の 54 個の要素が対象。BF16 は、公式のモデルを PyTorch で動かした結果。3 つの構成とも、causal Attention で処理した。
+
 [入力長・タスク別の性能と CPU 負荷](how-it-works.md#性能) · [transformers との精度の比較](how-it-works.md#精度)
 
 ## 必要な環境
 
 - XDNA 2 の NPU を搭載した Windows 11 の PC。Ryzen AI 7 PRO 350、メモリ 32 GB、NPU ドライバー 32.0.20102.4480 で検証している。
-- 空きメモリ（コンテキスト長が既定の 4,096 トークンの場合）。LFM3-1.7B は約 4.5 GB、Qwen3-1.7B は約 5.5 GB、Qwen3.5-4B は約 8.0 GB。`--draft` を使う場合はさらに 0.6 GB。
+- 空きメモリ（コンテキスト長が既定の 4,096 トークンの場合）。LFM3-1.7B は約 4.5 GB、Qwen3-1.7B は約 5.5 GB、Qwen3.5-4B は約 8.0 GB、H2O-Lightning-4B は約 9.5 GB。`--draft` を使う場合はさらに 0.6 GB。
 - 64 ビット版の Python 3.12。
 - [Microsoft Visual C++ 再頒布可能パッケージ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist)（x64）。
 
@@ -145,6 +168,8 @@ Qwen3.5-4B を使う場合は、専用の重み、MTP の層、トークナイ�
 ```powershell
 .venv\Scripts\python download.py qwen3.5
 ```
+
+H2O-Lightning-4B のセットアップは「[文章と画像への質問](#文章と画像への質問)」に示す。
 
 ## 使い方
 
@@ -201,6 +226,69 @@ Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とす
 
 Qwen3-1.7B は `check_model.py qwen3`、Qwen3.5-4B は `check_model.py qwen3.5` で検証する。
 
+## 文章と画像への質問
+
+[H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) は、文章や画像について、はい／いいえ、選択肢、段階評価、バウンディングボックスの質問に答える。[`serve.py`](../../serve.py) がモデルを NPU で動かし、公式の `h2o_lightning_shim.py` が API を提供する。
+
+### モデルの変換
+
+NPU カーネルと重みは、手元の PC で作る。[ビルド用のツール](#ソースからのビルド)、約 25 GB の空き容量、量子化の較正に使う文章と画像が必要。
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-build.txt -r requirements-check.txt -r requirements-h2o.txt
+.venv\Scripts\python build.py h2o
+.venv\Scripts\python download.py h2o
+.venv\Scripts\hf download h2oai/h2o-lightning-4b --revision ab3244739a970d21ab67125825efe3d20b111675 --local-dir local/h2o-lightning-4b
+git clone -c core.longpaths=true --depth 1 --branch b13024 https://github.com/ggml-org/llama.cpp local/llama.cpp
+```
+
+[llama.cpp のリリース](https://github.com/ggml-org/llama.cpp/releases/tag/b13024)の `llama-b13024-bin-win-vulkan-x64.zip` を `local/llama-b13024` に展開し、重みを変換する。変換には約 15 分かかる。
+
+```powershell
+.venv\Scripts\python convert.py local/h2o-lightning-4b --text calibration.txt --llama local/llama.cpp local/llama-b13024 --pictures screenshots
+```
+
+- `calibration.txt`: 実際のリクエストに近い文章。40,000 トークン以上。
+- `screenshots`: 実際のリクエストに近い画像のフォルダー。検証では、性能の測定に使っていないスクリーンショット 12 枚を使った。
+
+### サーバーの起動
+
+```powershell
+.venv\Scripts\python serve.py
+```
+
+`ready` と表示されたら、別のターミナルで shim を起動する。
+
+```powershell
+$env:SHIM_ATTENTION_MODE = "causal"
+.venv\Scripts\python local/h2o-lightning-4b/h2o_lightning_shim.py
+```
+
+### リクエストの例
+
+```python
+import base64, json, urllib.request
+
+with open("screen.png", "rb") as f:
+    screen = "data:image/png;base64," + base64.b64encode(f.read()).decode()
+request = {
+    "state": {"screen": screen},
+    "questions": {
+        "login": {"type": "noul", "instructions": "Is a sign-in form visible in `screen`?", "criteria": {"true": "yes", "false": "no"}},
+        "search": {"type": "box", "instructions": "the main search box in `screen`"},
+    },
+}
+call = urllib.request.Request("http://127.0.0.1:8741/v1/systemone", json.dumps(request).encode(), {"Content-Type": "application/json"})
+with urllib.request.urlopen(call) as reply:
+    print(json.dumps(json.load(reply)["answers"], indent=2))
+```
+
+`noul` は、はい／いいえで答える質問の種類。API の仕様は[モデルカード](https://huggingface.co/h2oai/h2o-lightning-4b#the-api)にある。HIJU には次の制限がある。
+
+- Attention は causal。公式の既定値は two-way。
+- `state` と質問 1 つの合計は 4,096 トークンまで。1280×800 の画像は 1,000 トークンになる。
+- 画像のサイズごとにビルドが必要。モデルは画像を 32 ピクセルの倍数に縮小・拡大し、既定の設定では 1,638,400 ピクセル以下にする。`build.py h2o` は、[`configs/h2o.toml`](../../configs/h2o.toml) にある一般的な画面サイズに対応する。ほかのサイズは `build.py h2o 1536x736` のように追加する。対応していないサイズの画像には、HTTP 422 を返す。
+
 ## ソースからのビルド
 
 ビルドには、「C++ によるデスクトップ開発」を含む [Build Tools for Visual Studio](https://visualstudio.microsoft.com/ja/downloads/) が必要。フォルダーのパスには、ASCII 文字だけを使い、空白を含めない。
@@ -214,4 +302,4 @@ Qwen3-1.7B は `check_model.py qwen3`、Qwen3.5-4B は `check_model.py qwen3.5` 
 
 ## ライセンス
 
-コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)、Unsloth が配布する [GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)、ggml-org が配布する [MTP の層の GGUF](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF) も同じ。
+コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)、Unsloth が配布する [GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)、ggml-org が配布する [MTP の層の GGUF](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF)、Qwen3.5-4B をもとに H2O.ai が開発した [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) も同じ。
