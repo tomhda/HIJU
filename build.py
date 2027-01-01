@@ -114,7 +114,7 @@ def vision():
 
     jobs = [(run, units[i:i + 4]) for run in passes.RUNS for i in range(0, len(units), 4)]
     with ThreadPoolExecutor(4) as pool:
-        if not SIZES:
+        if not SIZES or not all((WORK / f"v{role}.o").is_file() for role in range(3)):  # the prebuilt files come without them
             list(pool.map(generate, loops))
             list(pool.map(kernel, range(3)))
         list(pool.map(lambda j: stream(f"vision_{j[0]}_{j[1][0]}", "vision" if j == jobs[0] and not SIZES else None, "{0}",
