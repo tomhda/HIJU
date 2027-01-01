@@ -16,8 +16,8 @@ MARK = 102                                                         # stands for 
 OPS = "init in_delta in_full rates unit_a unit_b mixed tail keys totals attended residual forward logits".split()
 ALIGN = 512 * 1024 // 4                                            # streams start at multiples of 512 KB
 # Instruction streams of prefill: name, arguments of qwen35/prefill_graph.py. The engine knows the names
-PREFILL = dict(in_delta="product 24 5 1", in_attention="product 20 5 1", delta="delta", attention="attention", out_delta="product 5 8 2", out_attention="product 5 8 1",
-               feed_forward_sum="feed_forward 2", feed_forward="feed_forward 1", guess_in="product 5 10 1", guess_keys="product 4 5 1")
+PREFILL = dict(in_delta="product 24 5 1", in_attention="product 20 5 1", delta0="delta 0", delta1="delta 1", delta2="delta 2", attention="attention",
+               out_delta="product 5 8 2", out_attention="product 5 8 1", feed_forward_sum="feed_forward 2", feed_forward="feed_forward 1", guess_in="product 5 10 1", guess_keys="product 4 5 1")
 
 
 # ---------------------------------------------------------------- the phases
@@ -123,7 +123,7 @@ class Shape:
     partial_rotary_factor: float
     q4_1_layers: int
 
-    engine, small_code = "qwen35", True                            # source file in engine/. small_code: see npu/shape.py
+    engine, small_code, packed = "qwen35", True, True              # source file in engine/. small_code, packed: see npu/shape.py
     kernels = (*(("qwen35/decode", f"decode{r}", f"-DROLE={r}", f"-DSTATE_WORDS={WORDS[r]}") for r in (0, 1)), ("qwen35/prefill", "prefill"))
 
     def __post_init__(self):

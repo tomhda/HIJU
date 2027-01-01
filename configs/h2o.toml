@@ -1,0 +1,38 @@
+# H2O-Lightning-4B, a model for questions about text and pictures: Qwen3.5-4B with other weights, and its vision tower. serve.py answers with it.
+name = "H2O-Lightning-4B"
+
+[model]                                    # as in qwen3.5.toml
+architecture = "qwen35"
+layers = "dddf dddf dddf dddf dddf dddf dddf dddf"
+hidden_size = 2560
+intermediate_size = 9216
+num_attention_heads = 16
+num_key_value_heads = 4
+head_dim = 256
+vocab_size = 248320
+norm_eps = 1e-6
+rope_theta = 1e7
+partial_rotary_factor = 0.25
+q4_1_layers = 4
+
+[files]                                    # convert.py makes the weights
+tokenizer = ["https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/tokenizer.json",
+             "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"]
+
+[vision]
+# The sizes of pictures that have instruction streams, after the scaling of the model: to multiples of 32, and to at most 1,638,400 pixels with the usual settings.
+# For another one: python build.py h2o WIDTHxHEIGHT
+sizes = [
+    "800x608",                             # 800 x 600
+    "1024x768", "768x1024",
+    "1280x704",                            # 1280 x 720
+    "1280x800",
+    "1376x768",                            # 1366 x 768
+    "1280x1024",
+    "1440x896",                            # 1440 x 900
+    "1536x864",
+    "1600x896",                            # 1600 x 900
+    "1600x992",                            # 1680 x 1050, 1920 x 1200
+    "1696x960",                            # 1920 x 1080
+    "1920x1088",                           # 1920 x 1080 with a higher limit
+]

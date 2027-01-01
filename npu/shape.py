@@ -90,6 +90,8 @@ class Shape:
     def small_code(self):                                          # decode.cc with convolutions, gates and a window hardly fits into the 16 KB of a core: no inlining, tail merging
         return self.convolutions > 0
 
+    packed = False                                                 # whether pack.py shortens the inner loops of prefill.cc, which is larger in other models
+
     @property
     def groups(self):                                              # of the residual, also its columns / 512
         return self.hidden_size // 512

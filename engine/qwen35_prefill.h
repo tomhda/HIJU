@@ -1,17 +1,20 @@
-// Prefill of Qwen3.5-4B for units of 256 tokens (npu/qwen35/prefill.cc, npu/qwen35/prefill_graph.py). The NPU computes the matrix products, the states of the
-// DeltaNets and the attention; the host computes norms, residuals, convolutions, rotary embeddings and the factors of the DeltaNets. A layer has four steps on
-// the NPU with the work of the host between them. The units go through the steps one behind the other: the host prepares the next step of one while the NPU
-// works on others. A tile holds 8 tokens x 8 numbers; a residual is [32 of 8 tokens][kEights of 8 numbers] tiles.
+// Prefill of Qwen3.5-4B for units of 256 tokens (npu/qwen35/prefill.cc, npu/qwen35/prefill_graph.py): a common text and questions behind it.
+// The common text comes first. A conversation is a common text without questions. Each question has blocks of 8 tokens of its own in one unit; it sees the
+// common text and itself. The NPU computes the matrix products, the states of the DeltaNets and the attention; the host computes norms, residuals,
+// convolutions, rotary embeddings and the factors of the DeltaNets. A layer has four steps on the NPU with the work of the host between them. The units go
+// through the steps one behind the other: the host prepares the next step of one while the NPU works on others. A tile holds 8 tokens x 8 numbers; a
+// residual is [32 of 8 tokens][kEights of 8 numbers] tiles.
 #pragma once
 
 namespace prefill {
 #include "../npu/qwen35/prefill_layout.h"
 constexpr int kEights = kDim / 8, kUnits = 4, kSides = 2, kStateHeads = 32;
 enum { kInDelta, kInFull, kStates, kAttend, kOutDelta, kOutFull, kForward2, kForward, kGuessIn, kGuessKeys, kKinds };  // steps. The last two: for the layer that guesses
-constexpr const char* kNames[kKinds] = {"in_delta", "in_attention", "delta", "attention", "out_delta", "out_attention", "feed_forward_sum", "feed_forward", "guess_in", "guess_keys"};
+constexpr const char* kNames[kKinds] = {"in_delta", "in_attention", "delta0", "attention", "out_delta", "out_attention", "feed_forward_sum", "feed_forward", "guess_in", "guess_keys"};
 constexpr size_t kRowsOf512 = size_t(kColumns) * 8 * kResultBytes;  // the results of a pass for a chunk
 constexpr size_t kGates = size_t(2) * 16 * 18 * kPieceBytes;        // x of the second product of a feed-forward block, in front of its results
-constexpr size_t kStateBytes = size_t(kColumns) * 64 * kPieceBytes, kDeltaPieces = 1 + 8 * 12;
+constexpr size_t kStateBytes = size_t(kColumns) * 64 * kPieceBytes, kMostPieces = 1 + 8 * 20;
+constexpr int kLongest = (kBefore + 1) * 8;                       // tokens of a question
 constexpr uint32_t kKeyMark = 101 * 8 * 576;                        // of prefill_graph.py
 
 __m512 wide(const uint8_t* p) { return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16)); }
@@ -38,6 +41,8 @@ const uint8_t* rows_at(const uint8_t* rows, int passes, int sixteen, int r8) {
   const int chunk = sixteen >> 3, core = sixteen >> 2 & 1, s = sixteen & 3, pass = r8 >> 6, column = r8 >> 3 & 7, g = r8 >> 2 & 1;
   return rows + ((size_t(chunk * kColumns + column) * passes + pass) * 8 + (g * 2 + (s >> 1)) * 2 + core) * kResultBytes + (s & 1) * 1024 + (r8 & 3) * 256;
 }
+// Whole lines past the caches. A line that is flushed and then written again costs 300 ns.
+void stream(uint8_t* to, const uint8_t* from, size_t bytes) { for (size_t i = 0; i < bytes; i += 64) _mm512_stream_si512(reinterpret_cast<__m512i*>(to + i), _mm512_load_si512(from + i)); }
 // The same place in the x of a product: a tile of bfp16, the one of the next 8 tokens is 4 tiles behind it
 uint8_t* x_at(uint8_t* x, int width, int sixteen, int c8) {
   const int chunk = sixteen >> 3, core = sixteen >> 2 & 1, s = sixteen & 3, part = c8 >> 2 & 15, block = c8 >> 6;
@@ -55,11 +60,16 @@ class Prefill {
       words_[k].resize(bytes.size() / 4), std::memcpy(words_[k].data(), bytes.data(), bytes.size());
       code_[k] = instructions(k);
     }
+    for (int h = 0; h < 3; h++) {
+      const auto bytes = read_file(folder + "/prefill_delta" + std::to_string(h) + ".bin");
+      state_words_[h] = uint32_t(bytes.size() / 4), state_code_[h] = xrt::bo(m.device, bytes.size(), xrt::bo::flags::cacheable, kernel_.group_id(1));
+      std::memcpy(state_code_[h].map<char*>(), bytes.data(), bytes.size()), state_code_[h].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
     for (size_t i = 0; i < words_[kAttend].size(); i++) if (words_[kAttend][i] == kKeyMark) lengths_.push_back(i);
     require(lengths_.size() == kColumns, "the instructions do not match npu/qwen35/prefill_graph.py");
     for (Unit& u : units_) {
       u.x = buffer(size_t(2) * 16 * 5 * kPieceBytes, 1), u.rows = buffer(2 * 24 * kRowsOf512, 3);
-      u.pieces = buffer(kDeltaPieces * kColumns * kPieceBytes, 1), u.mixed = buffer(size_t(16) * 64 * kResultBytes, 3);
+      u.pieces = buffer(kMostPieces * kColumns * kPieceBytes, 1), u.mixed = buffer(size_t(16) * 64 * kResultBytes, 3);
       u.out_x = buffer(size_t(2) * 16 * 10 * kPieceBytes, 1), u.forward_x = buffer(size_t(2) * 16 * 5 * kPieceBytes, 1), u.forward = buffer(kGates + 2 * 5 * kRowsOf512, 3);
       u.code = instructions(kAttend);
       for (auto* b : {&u.x, &u.rows, &u.pieces, &u.mixed, &u.out_x, &u.forward_x, &u.forward}) std::memset(b->map<char*>(), 0, b->size()), b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -73,49 +83,62 @@ class Prefill {
   ~Prefill() {
     for (Unit& u : units_) if (u.run) u.run->wait(std::chrono::milliseconds(2000));
   }
-  // The tokens of `text` from `start` on: 0, or where the last call has ended. behind: the token behind them, for the layer that guesses
-  void run(const std::vector<int>& text, int start, int behind) {
-    if (start == 0) clear();
-    const int last = m.guess ? kLayers * 4 + 1 : (kLayers - 1) * 4, count = static_cast<int>(text.size());
-    total_ = count, behind_ = behind;
-    int next = start / 8 * 8, skip = start % 8;                    // the memory of the keys has groups of 8
-    const auto load_unit = [&](Unit& u) {
-      u.step = -1;
-      if (next >= count) return;
-      u.tokens = &text[next], u.position = next, u.count = std::min(kUnit, count - next), u.skip = skip, next += u.count, skip = 0, u.step = 0;
-      begin(u);
-      launch(u, 0, 0);
-      if (delta(0)) rates(u, 0);
-    };
-    const int used = std::min(kUnits, (count - next + kUnit - 1) / kUnit);
-    for (int i = 0; i < used; i++) load_unit(units_[i]);
-    for (bool busy = true, started = false; busy;) {
-      const bool spread_out = !started;                            // at the start, a unit waits until it is one step behind the one before
-      busy = false, started = true;
-      for (int i = 0; i < used; i++) {
-        Unit& u = units_[i];
-        const int at = u.step;
-        if (at < 0) continue;
-        busy = true;
-        if (spread_out && i > 0 && units_[i - 1].step >= 0 && units_[i - 1].step < at + 2) { started = false; continue; }
-        xrt::run& run = *u.run;
-        u.run = nullptr;
-        finish(run, kNames[kind(at / 4, at % 4)]);
-        host(u, at / 4, at % 4);
-        if (at == last) { load_unit(u); continue; }
-        u.step = at + 1;
-        launch(u, u.step / 4, u.step % 4);
-        if (u.step % 4 == 0 && u.step < kLayers * 4 && delta(u.step / 4)) rates(u, u.step / 4);
+  // A slot holds a common text: its states, keys and values. Slot 0 is that of the decoder.
+  // tokens: those of the common text, then the questions, each with its length. start: the common tokens that the slot already has: none or all that it holds.
+  // places: tokens of the common text whose residuals are of interest. out: [question, then place][kDim], the residual of the last token, normalized for the output layer
+  // behind: the token behind the common text, for the layer that guesses, or -1: no guesses will follow
+  // Jobs for different slots are read together. That for slot 0 is the last one: its keys and values stay in the memory of the host, where the decoder needs them.
+  struct Token { int id; const float* row; int at[3]; };           // row: of a picture, or null. at: positions in time, height, width
+  struct Job { int slot; const Token* tokens; int start, common; const int* lengths; int questions; const int* places; int count; float* out; int behind; };
+  void run(const Job* jobs, int count) {
+    try {
+      std::vector<Plot> plots;
+      for (int i = 0; i < count; i++) {
+        for (int j = 0; j < i; j++) require(jobs[j].slot != jobs[i].slot && jobs[j].slot != 0, "jobs need slots of their own, slot 0 at the end");
+        plan(jobs[i], plots);
       }
+      read(plots);
+      for (int i = 0; i < count; i++) lengths_of_[jobs[i].slot] = jobs[i].common;
+    } catch (...) {                                                // the next call needs runs that have ended
+      for (Unit& u : units_) if (u.run) u.run->wait(std::chrono::milliseconds(2000)), u.run = nullptr;
+      throw;
     }
   }
-  // The states behind the last token, for the decoder
+  // The common text of a slot also becomes that of another one.
+  void copy(int from, int to) {
+    const int blocks = (lengths_of_[from] + 31) / 32;
+    require(from != to && lengths_of_[from] > 0, "nothing to copy");
+    use(to), lengths_of_[to] = 0;
+    const uint8_t* const keys = m.slots[from].map<const uint8_t*>();
+    uint8_t* const more = m.slots[to].map<uint8_t*>();
+#pragma omp parallel
+    {
+#pragma omp for schedule(dynamic) nowait
+      for (int i = 0; i < kLayers * kColumns; i++) {
+        if (!delta(i / kColumns)) continue;
+        const State& a = layers_[i / kColumns].slots[from];
+        State& b = layers_[i / kColumns].slots[to];
+        const size_t part = kStateBytes / kColumns, at = i % kColumns * part;
+        flush(a.state.map<const uint8_t*>() + at, part), _mm_mfence();
+        stream(b.state.map<uint8_t*>() + at, a.state.map<const uint8_t*>() + at, part);
+        if (i % kColumns == 0) b.past = a.past, std::copy_n(a.scale, kStateHeads, b.scale);
+      }
+#pragma omp for schedule(dynamic)
+      for (int i = 0; i < kPeriods * kKv; i++) {
+        const size_t at = Memory::place(i / kKv, i % kKv), bytes = size_t(blocks) * kKeyBlock;
+        stream(more + at, keys + at, bytes);
+      }
+      _mm_sfence();
+    }
+    lengths_of_[to] = lengths_of_[from];
+  }
+  // The states behind the last token of slot 0, for the decoder
   void hand_over(Decoder& to) const {
 #pragma omp parallel for schedule(static)
     for (int n = 0; n < kHalf; n++)
       for (int l = 0; l < kLayers; l++) {
         if (!delta(l)) continue;
-        const Layer& y = layers_[l];
+        const State& y = layers_[l].slots[0];
         const uint8_t* state = y.state.map<const uint8_t*>();
         for (int u = 0; u < 2; u++) {
           const int head = n + u * 8;                              // of the keys
@@ -149,19 +172,118 @@ class Prefill {
   }
 
  private:
-  struct Layer {
-    xrt::bo in, out, forward, state, keys;
-    std::vector<float> norm, ffn_norm, conv, unit_norm, rate, bias, rates;  // conv: [1024 of 8 channels][4][8]. rates: [alpha, beta][32] rows of x
+  struct Plot;
+  // Spread the tokens over units
+  void plan(const Job& job, std::vector<Plot>& all) {
+    const auto& [slot, tokens, start, common, lengths, questions, places, count, out, behind] = job;
+    use(slot);
+    require(common > 0 && start <= common && (start == 0 || start == lengths_of_[slot]), "the common text is another one");
+    if (start == 0) clear(slot);
+    lengths_of_[slot] = 0;                                         // until the end: a failure leaves no common text
+    const int before = (common + 7) / 8 * 8, base = start == common ? before : start / 8 * 8;  // the questions start behind a whole block
+    std::vector<Plot> plots;
+    const auto open = [&](int position) {
+      Plot& p = plots.emplace_back();
+      p.slot = slot, p.common = common, p.position = position, p.shared = (before - position) / 8, p.out = out, p.end = tokens + common, p.behind = behind;
+    };
+    const auto put_block = [&](Plot& p, const Token* from, int count) {
+      for (int t = 0; t < 8; t++) p.token[p.blocks * 8 + t] = from + std::min(t, count - 1), p.valid[p.blocks * 8 + t] = t < count;
+      p.start[p.blocks] = static_cast<int8_t>(p.blocks), p.blocks++;
+    };
+    for (int at = base; at < common; at += 8) {
+      if (plots.empty() || plots.back().blocks == kUnit / 8) open(at);
+      put_block(plots.back(), tokens + at, std::min(8, common - at));
+    }
+    if (base < start) plots[0].skip = start - base, std::fill_n(plots[0].valid, start - base, false);
+    std::vector<int> order(questions), begin(questions);
+    for (int q = 0, at = common; q < questions; at += lengths[q++]) order[q] = q, begin[q] = at, require(lengths[q] > 0 && lengths[q] <= kLongest, "a question is too long");
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return (lengths[a] + 7) / 8 > (lengths[b] + 7) / 8; });
+    for (int i = 0; i < count; i++) {
+      require(places[i] >= start && places[i] < common, "a place outside of the new text");
+      plots[(places[i] - base) / kUnit].answers.push_back({questions + i, (places[i] - base) % kUnit});
+    }
+    size_t first = plots.empty() ? 0 : plots.size() - 1;           // the questions go where there is room
+    for (int q : order) {
+      const int blocks = (lengths[q] + 7) / 8;
+      size_t p = first;
+      while (p < plots.size() && plots[p].blocks + blocks > kUnit / 8) p++;
+      if (p == plots.size()) open(plots.empty() ? before : plots.back().position + kUnit);
+      Plot& plot = plots[p];
+      const int from = plot.blocks;
+      for (int b = 0; b < blocks; b++) put_block(plot, tokens + begin[q] + b * 8, std::min(8, lengths[q] - b * 8)), plot.start[from + b] = static_cast<int8_t>(from);
+      plot.answers.push_back({q, from * 8 + lengths[q] - 1}), plot.histories = std::max(plot.histories, blocks > 9 ? 2 : 1);
+    }
+    require(!plots.empty() && plots.back().position + plots.back().blocks * 8 <= kPositions, "no tokens or too many");
+    for (Plot& p : plots)
+      for (int b = p.blocks; b < kUnit / 8; b++) p.start[b] = static_cast<int8_t>(b), std::fill_n(p.token + b * 8, 8, tokens), std::fill_n(p.valid + b * 8, 8, false);
+    std::move(plots.begin(), plots.end(), std::back_inserter(all));
+  }
+  void read(const std::vector<Plot>& plots) {
+    size_t next = 0;
+    const auto load_unit = [&](Unit& u) {
+      u.step = -1;
+      if (next == plots.size()) return;
+      u.plot = &plots[next++], u.step = 0;
+      begin_unit(u);
+      launch(u, 0, 0);
+      if (delta(0)) rates(u, 0);
+    };
+    const int used = static_cast<int>(std::min<size_t>(kUnits, plots.size()));
+    for (int i = 0; i < used; i++) load_unit(units_[i]);
+    for (bool busy = true, started = false; busy;) {
+      const bool spread_out = !started;                            // at the start, a unit waits until it is one step behind the one before
+      busy = false, started = true;
+      for (int i = 0; i < used; i++) {
+        Unit& u = units_[i];
+        const int at = u.step;
+        if (at < 0) continue;
+        busy = true;
+        if (spread_out && i > 0 && units_[i - 1].step >= 0 && units_[i - 1].step < at + 2) { started = false; continue; }
+        xrt::run& run = *u.run;
+        u.run = nullptr;
+        finish(run, kNames[kind(at / 4, at % 4)]);
+        host(u, at / 4, at % 4);
+        if (at == u.plot->last()) { load_unit(u); continue; }
+        u.step = at + 1;
+        launch(u, u.step / 4, u.step % 4);
+        if (u.step % 4 == 0 && u.step < kLayers * 4 && delta(u.step / 4)) rates(u, u.step / 4);
+      }
+    }
+  }
+  struct State {                                                   // of a layer and a common text
+    xrt::bo state, keys;
     std::vector<float> past;                                       // the last 3 products in front of the convolution: [1024 of 8 channels][3][8]
     double scale[kStateHeads];                                     // a state is this times the numbers in memory
+  };
+  struct Layer {
+    xrt::bo in, out, forward;
+    std::vector<float> norm, ffn_norm, conv, unit_norm, rate, bias, rates;  // conv: [1024 of 8 channels][4][8]. rates: [alpha, beta][32] rows of x
+    State slots[kSlots];
+  };
+  struct Plot {                                                    // what a unit has
+    int slot, common;                                              // where its text is, the tokens of the common text
+    float* out;                                                    // for the answers
+    const Token* end;                                              // of the common text
+    int behind;                                                    // the token behind it, or -1
+    int position = 0, blocks = 0, shared = 0;                      // of the first token in the memory of the keys, a multiple of 8; blocks of 8 tokens; those of the common text, from the first one of the unit on
+    int skip = 0;                                                  // the slot has the first `skip` tokens of the unit already
+    int histories = 0;                                             // pieces for each block
+    int8_t start[kUnit / 8];                                       // of every block: the first one of its question
+    const Token* token[kUnit];
+    bool valid[kUnit];                                             // whether a token counts and is new
+    struct Answer { int question, token; };
+    std::vector<Answer> answers;
+    bool ends_early() const { return behind < 0 && answers.empty(); }  // the keys and values of the last layer are all that is of interest
+    int last() const { return behind >= 0 ? kLayers * 4 + 1 : ends_early() ? (kLayers - 1) * 4 : kLayers * 4 - 1; }  // step
   };
   struct Unit {
     xrt::bo x, rows, pieces, mixed, out_x, forward_x, forward, code;  // of the steps: x of the first product, its rows, inputs and results of the second step ...
     std::vector<float> h = std::vector<float>(size_t(kUnit) * kDim + 16);
     std::vector<double> a = std::vector<double>(size_t(kUnit) * kStateHeads), b = a;
     xrt::run runs[kKinds], *run = nullptr;                         // made once: a hang followed now and then when they came and went. run: the active one
-    const int* tokens;
-    int position, count, skip, step;                               // position: a multiple of 8. The context has the first `skip` tokens; count includes them
+    std::vector<Angles> angles = std::vector<Angles>(kUnit);
+    const Plot* plot;
+    int step;
     float* residual() { return reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(h.data()) + 63) & ~uintptr_t(63)); }
   };
 
@@ -185,11 +307,20 @@ class Prefill {
     put_tile(p.ones, v);
     std::memcpy(to, &p, sizeof p), flush(to, sizeof p);
   }
-  void clear() {                                                   // for a new text
+  void use(int slot) {
+    require(slot >= 0 && slot < kSlots, "no such slot");
+    if (!m.slots[slot].size()) m.slots[slot] = buffer(Memory::place(kPeriods, kKv), 2);
+    for (int l = 0; l < kLayers; l++) {
+      State& s = layers_[l].slots[slot];
+      if (!delta(l)) { if (!s.keys) s.keys = xrt::bo(m.slots[slot], m.slots[slot].size() - Memory::place(l / 4, 0), Memory::place(l / 4, 0)); }
+      else if (!s.state) s.state = buffer(kStateBytes, 2), s.past.resize(1024 * 24);
+    }
+  }
+  void clear(int slot) {                                           // for a new text
 #pragma omp parallel for schedule(dynamic)
     for (int l = 0; l < kLayers; l++) {
-      Layer& y = layers_[l];
       if (!delta(l)) continue;
+      State& y = layers_[l].slots[slot];
       std::memset(y.state.map<char*>(), 0, kStateBytes), flush(y.state.map<char*>(), kStateBytes);
       y.past.assign(1024 * 24, 0.f), std::fill_n(y.scale, kStateHeads, 1.0);
     }
@@ -232,18 +363,18 @@ class Prefill {
     bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   }
   static size_t first_row(int pass, int column, int g) { return size_t(pass) * 512 + column * 64 + g * 32; }
+  static void plain(const Rows& list, size_t first, int b, uint8_t* to) {
+    pack([&](int r) { return list[first + r]; }, [&](int k) { return b * 16 + k; }, to);
+  }
+  static void exact(const std::vector<float>& v, int columns, size_t first, int b, uint8_t* to, uint8_t* more) {
+    pack_two([&](int r) { return &v[(first + r) * columns]; }, [&](int k) { return b * 16 + k; }, to, more);
+  }
   void load_guess() {
     Rows list[2];
     Memory::add_rows(list[0], *m.guess, "blk.32.nextn.eh_proj.weight", 2 * kDim, kDim);
     for (const char* name : {"blk.32.attn_k.weight", "blk.32.attn_v.weight"}) Memory::add_rows(list[1], *m.guess, name, kDim, 1024);
     for (int i = 0; i < 2; i++)
       make(i ? guess_keys_ : guess_in_, kRowsOut, i ? 4 : 5, 1, i ? 5 : 10, [&](int pass, int c, int g, int b, uint8_t* to, uint8_t*) { plain(list[i], first_row(pass, c, g), b, to); });
-  }
-  static void plain(const Rows& list, size_t first, int b, uint8_t* to) {
-    pack([&](int r) { return list[first + r]; }, [&](int k) { return b * 16 + k; }, to);
-  }
-  static void exact(const std::vector<float>& v, int columns, size_t first, int b, uint8_t* to, uint8_t* more) {
-    pack_two([&](int r) { return &v[(first + r) * columns]; }, [&](int k) { return b * 16 + k; }, to, more);
   }
   void load(int l) {
     Layer& y = layers_[l];
@@ -253,7 +384,6 @@ class Prefill {
     if (delta(l)) Memory::add_rows(in, m.file, p + "attn_qkv.weight", kDim, 8192), Memory::add_rows(in, m.file, p + "attn_gate.weight", kDim, 4096);
     else in = Decoder::queries(m.file, p), Memory::add_rows(in, m.file, p + "attn_k.weight", kDim, 1024), Memory::add_rows(in, m.file, p + "attn_v.weight", kDim, 1024);
     make(y.in, kRowsOut, static_cast<int>(in.size() / 512), 1, 5, [&](int pass, int c, int g, int b, uint8_t* to, uint8_t*) { plain(in, first_row(pass, c, g), b, to); });
-    if (l + 1 == kLayers && !m.guess) return;                      // the last layer ends with its keys and values then
     if (delta(l)) {
       const auto v = values(m.file.at(p + "ssm_out.weight", 13, {4096, kDim}));
       make(y.out, kRowsOut, 5, 2, 8, [&](int pass, int c, int g, int b, uint8_t* to, uint8_t* more) { exact(v, 4096, first_row(pass, c, g), b, to, more); });
@@ -263,7 +393,6 @@ class Prefill {
       y.conv.resize(conv.size());
       for (int c = 0; c < 8192; c++) for (int j = 0; j < 4; j++) y.conv[c / 8 * 32 + j * 8 + c % 8] = conv[c * 4 + j];
       y.unit_norm = m.file.floats(p + "ssm_norm.weight", {128}), y.bias = m.file.floats(p + "ssm_dt.bias", {32}), y.rate = m.file.floats(p + "ssm_a", {32});
-      y.state = buffer(kStateBytes, 2);
     } else {
       Memory::add_rows(out, m.file, p + "attn_output.weight", 4096, kDim);
       make(y.out, kRowsOut, 5, 1, 8, [&](int pass, int c, int g, int b, uint8_t* to, uint8_t*) { plain(out, first_row(pass, c, g), b, to); });
@@ -300,12 +429,18 @@ class Prefill {
     }
   }
   // The tokens -> x of the first layer
-  void begin(Unit& u) {
+  void begin_unit(Unit& u) {
+    const Plot& p = *u.plot;
     uint8_t* const x = u.x.map<uint8_t*>();
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < kUnit / 16; i++) {
       alignas(64) float rows[16][kDim];
-      for (int t = 0; t < 16; t++) row6(m.table + size_t(u.tokens[std::min(i * 16 + t, u.count - 1)]) * kRow6, rows[t]);
+      for (int t = 0; t < 16; t++) {
+        const Token& k = *p.token[i * 16 + t];
+        u.angles[i * 16 + t] = Angles(k.at);
+        if (k.row) std::memcpy(rows[t], k.row, sizeof rows[t]);
+        else row6(m.table + size_t(k.id) * kRow6, rows[t]);
+      }
       float* h = u.residual() + size_t(i) * 2 * kEights * 64;
       __m512 sum[2][4];
       for (auto& a : sum) for (auto& b : a) b = _mm512_setzero_ps();
@@ -341,14 +476,29 @@ class Prefill {
       write(h, norm, x, i, sum);
     }
   }
+  // Behind the last layer: normal(h + rows) of the last token of each question
+  void answer(Unit& u, const uint8_t* rows) {
+    for (const auto& a : u.plot->answers) {
+      alignas(64) float x[kDim];
+      const int t = a.token;
+      for (int r = 0; r < kEights; r++) flush(rows_at(rows, 5, t >> 4, r), 256);
+      _mm_mfence();
+      for (int r = 0; r < kEights; r++) {
+        const uint8_t* from = rows_at(rows, 5, t >> 4, r) + (t >> 3 & 1) * 128 + t % 8 * 16;
+        const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(from))), 16));
+        _mm256_store_ps(x + r * 8, _mm256_add_ps(v, _mm256_loadu_ps(u.residual() + (size_t(t / 8) * kEights + r) * 64 + t % 8 * 8)));
+      }
+      rms_norm(x, m.norm.data(), kDim, u.plot->out + size_t(a.question) * kDim);
+    }
+  }
   // Behind the last layer: h += rows, then the x of the layer that guesses: normal(token behind this one), normal(normal(h))
   void add_last(Unit& u, const uint8_t* rows, uint8_t* x) {
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < kUnit / 16; i++) {
       alignas(64) static thread_local float e[16][kDim], tiles[2 * kEights][64];
       for (int t = 0; t < 16; t++) {
-        const int at = std::min(i * 16 + t, u.count - 1);
-        row6(m.table + size_t(u.position + at + 1 < total_ ? u.tokens[at + 1] : behind_) * kRow6, e[t]);
+        const Token* next = u.plot->token[i * 16 + t] + 1;
+        row6(m.table + size_t(next < u.plot->end ? next->id : u.plot->behind) * kRow6, e[t]);
       }
       float* h = u.residual() + size_t(i) * 2 * kEights * 64;
       __m512 a[2][4], b[2][4], c[2][4];                            // squares of h, of h * norm, of the tokens
@@ -414,42 +564,63 @@ class Prefill {
       for (int t = 0; t < 8; t++)
         for (int h = 0; h < kStateHeads; h++) {
           double &a = u.a[size_t(i * 8 + t) * kStateHeads + h], &b = u.b[size_t(i * 8 + t) * kStateHeads + h];
-          if (i * 8 + t < u.skip || i * 8 + t >= u.count) { a = 1, b = 0; continue; }
+          if (!u.plot->valid[i * 8 + t]) { a = 1, b = 0; continue; }
           const double v = double(out[t][h]) + y.bias[h];
           a = std::exp(y.rate[h] * (v > 30 ? v : std::log1p(std::exp(v)))), b = 1 / (1 + std::exp(-double(out[t][32 + h])));
         }
     }
   }
+  // to[8][8] = a * b' * scale: 8 tokens each, [16 of 8 numbers][kUnit tokens][8]
+  static void products(const float* a, const float* b, float scale, float* to) {
+    __m512 s[8][4];
+    for (auto& r : s) for (auto& c : r) c = _mm512_setzero_ps();
+    for (int i = 0; i < 16; i++, a += kUnit * 8, b += kUnit * 8)
+      for (int t = 0; t < 8; t++) {
+        const __m512 v = twice(a + t * 8);
+        for (int q = 0; q < 4; q++) s[t][q] = _mm512_fmadd_ps(v, _mm512_load_ps(b + q * 16), s[t][q]);
+      }
+    for (int t = 0; t < 8; t++) for (int q = 0; q < 4; q++) to[t * 8 + q * 2] = low_sum(s[t][q]) * scale, to[t * 8 + q * 2 + 1] = high_sum(s[t][q]) * scale;
+  }
   // Products -> convolution -> unit vectors, values and factors for the states
   void prepare_states(Unit& u, int l) {
     Layer& y = layers_[l];
+    const Plot& p = *u.plot;
     const uint8_t* rows = u.rows.map<const uint8_t*>();
     uint8_t* const pieces = u.pieces.map<uint8_t*>();
     constexpr int kBlocks = kUnit / 8;
+    const int shared = std::clamp(p.shared, 0, kBlocks), group = 4 + 4 * (2 + p.histories), common_end = std::min(p.common - p.position, kUnit);  // behind the last token of the common text
+    std::vector<std::pair<int, int>> parts;                        // pairs of tokens that follow each other: the common text, the questions
+    if (shared) parts.push_back({0, shared * 4});
+    for (int b = shared; b < kBlocks; b++) if (p.start[b] == b) parts.push_back({b * 4, b * 4 + 4}); else parts.back().second += 4;
 #pragma omp parallel for schedule(dynamic)
     for (int n = 0; n < kHeads; n++) {
       static thread_local std::vector<float> memory(size_t(64) * kUnit * 8 + 16);
       float* const all = reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(memory.data()) + 63) & ~uintptr_t(63));  // [q, k, v, v][16 of 8 numbers][token][8]
-      uint8_t* const mine = pieces + (size_t(n / 2) * kDeltaPieces + 1) * kPieceBytes;
+      uint8_t* const mine = pieces + (size_t(n / 2) * (1 + 8 * group) + 1) * kPieceBytes;
       const int side = n % 2;
+      for (int g = 0; g < 64; g += 4) for (int i = 0; i < kUnit / 16; i++) flush(rows_at(rows, 24, i, (g < 48 ? g / 16 * 256 + n * 16 : 512 + (n + 16) * 16) + g % 16), 1024);
+      _mm_mfence();
       for (int g = 0; g < 64; g++) {
         const int r8 = (g < 48 ? g / 16 * 256 + n * 16 : 512 + (n + 16) * 16) + g % 16;
         alignas(64) float raw[(kUnit + 8) * 8];                    // token t is at (t + 8) * 8
-        if (g % 4 == 0) { for (int i = 0; i < kUnit / 16; i++) flush(rows_at(rows, 24, i, r8), 1024); _mm_mfence(); }
         for (int i = 0; i < kUnit / 16; i++) {
           const uint8_t* from = rows_at(rows, 24, i, r8);
           for (int q = 0; q < 8; q++) _mm512_store_ps(raw + 64 + (i * 8 + q) * 16, wide(from + q * 32));
         }
-        float* past = &y.past[size_t(r8) * 24];
-        std::memset(raw + 5 * 8, 0, size_t(u.skip) * 32);          // the first tokens do not count, but their numbers must be finite
-        std::memcpy(raw + (u.skip + 5) * 8, past, 96), std::memcpy(past, raw + (u.count + 5) * 8, 96);
+        float* past = &y.slots[p.slot].past[size_t(r8) * 24];
         const float* conv = &y.conv[size_t(r8) * 32];
         const __m512 w[4] = {twice(conv), twice(conv + 8), twice(conv + 16), twice(conv + 24)};
-        for (int q = 0; q < kUnit / 2; q++) {
-          const float* from = raw + (q * 2 + 5) * 8;
-          __m512 s = _mm512_mul_ps(_mm512_loadu_ps(from), w[0]);
-          for (int j = 1; j < 4; j++) s = _mm512_fmadd_ps(_mm512_loadu_ps(from + j * 8), w[j], s);
-          _mm512_store_ps(all + (size_t(g) * kUnit + q * 2) * 8, _mm512_mul_ps(s, sigmoid(s)));
+        for (const auto& [first, end] : parts) {
+          const int from = first * 2 + (first ? 0 : p.skip);
+          std::memset(raw + (first * 2 + 5) * 8, 0, size_t(from - first * 2) * 32);  // the tokens that the slot has do not count, but their numbers must be finite
+          std::memcpy(raw + (from + 5) * 8, past, 96);             // in front of each question: the end of the common text
+          for (int q = first; q < end; q++) {
+            const float* from = raw + (q * 2 + 5) * 8;
+            __m512 s = _mm512_mul_ps(_mm512_loadu_ps(from), w[0]);
+            for (int j = 1; j < 4; j++) s = _mm512_fmadd_ps(_mm512_loadu_ps(from + j * 8), w[j], s);
+            _mm512_store_ps(all + (size_t(g) * kUnit + q * 2) * 8, _mm512_mul_ps(s, sigmoid(s)));
+          }
+          if (first < shared * 4) std::memcpy(past, raw + (common_end + 5) * 8, 96);
         }
       }
       for (int part = 0; part < 2; part++) {                       // q / sqrt(128), k
@@ -464,7 +635,7 @@ class Prefill {
       const auto tile_of = [&](int part, int g, int block) { return all + ((size_t(part) * 16 + g) * kUnit + block * 8) * 8; };
       for (int four = 0; four < kBlocks / 4; four++)
         for (int half = 0; half < 2; half++) {                     // values: 64 numbers of both heads
-          uint8_t* to = mine + (four * 12 + (half ? 10 : 0) + side) * kPieceBytes;
+          uint8_t* to = mine + (four * group + (half ? group - 2 : 0) + side) * kPieceBytes;
           for (int h = 0; h < 2; h++)
             for (int b = 0; b < 4; b++)
               for (int i = 0; i < 8; i++) {
@@ -473,9 +644,12 @@ class Prefill {
               }
           flush(to, kPieceBytes);
         }
-      double again[2] = {1, 1};
+      double again[2] = {1, 1}, left[2][kBefore + 1], part[2];     // of a question: what is left of the change of each block, of the common state
       for (int block = 0; block < kBlocks; block++) {
-        auto& piece = *reinterpret_cast<DeltaPiece*>(mine + (block / 4 * 12 + 2 + block % 4 * 2 + side) * kPieceBytes);
+        auto& piece = *reinterpret_cast<DeltaPiece*>(mine + (block / 4 * group + 2 + block % 4 * (2 + p.histories) + p.histories + side) * kPieceBytes);
+        auto* const history = reinterpret_cast<History*>(&piece - side - p.histories);
+        const bool mine = block >= shared;
+        const int number = mine ? block - p.start[block] : 0;      // of the block in its question
         __m512 gg[8][4], hh[8][4];
         for (auto* a : {&gg, &hh}) for (auto& r : *a) for (auto& c : r) c = _mm512_setzero_ps();
         for (int i = 0; i < 16; i++) {
@@ -489,7 +663,7 @@ class Prefill {
         for (int h = 0; h < 2; h++) {
           const int head = n + h * 16;
           Factors& f = piece.factors[h];
-          double &g = y.scale[head], A[8], W[8][8] = {}, MW[8][8] = {}, ratio[8][8];
+          double &g = y.slots[u.plot->slot].scale[head], A[8], W[8][8] = {}, MW[8][8] = {}, ratio[8][8];
           const auto a = [&](int t) { return u.a[size_t(block * 8 + t) * kStateHeads + head]; };
           if (block == 0) { again[h] = g < 0x1p-20 ? std::exp2(std::round(std::log2(g))) : 1, g /= again[h]; }  // what the last unit has left
           for (int t = 0; t < 8; t++) {
@@ -507,6 +681,23 @@ class Prefill {
             }
           }
           alignas(64) float old[64] = {}, out[64], change[64], id[64] = {};
+          if (mine) {                                              // the state in memory stays. change: what this block adds to the state at its end
+            if (number == 0) part[h] = 1;
+            const double now_g = g * std::max(part[h], 0x1p-20);   // the common state does not count any more below that
+            for (int t = 0; t < 8; t++) old[t * 9] = float(now_g * A[t]), id[t * 9] = float(again[h]);
+            again[h] = 1;
+            for (int t = 0; t < 8; t++) for (int r = 0; r < 8; r++) out[t * 8 + r] = float(MW[t][r]), change[t * 8 + r] = float(ratio[7][t] * W[t][r]);
+            for (int i = 0; i < number; i++) {
+              alignas(64) float kk[64], qk[64];
+              products(tile_of(1, 0, block), tile_of(1, 0, block - number + i), float(left[h][i] / now_g), kk);
+              products(tile_of(0, 0, block), tile_of(1, 0, block - number + i), float(left[h][i] / now_g), qk);
+              put_tile(history[i / 8].before[side * 2 + h][i % 8][0], kk), put_tile(history[i / 8].before[side * 2 + h][i % 8][1], qk);
+              left[h][i] *= A[7];
+            }
+            left[h][number] = 1, part[h] *= A[7];
+            put_two(f.old[0], old), put_two(f.out[0], out), put_two(f.change[0], change), put_tile(f.again, id);
+            continue;
+          }
           double next = std::max(g * A[7], 1e-30);                 // the state in memory does not count any more then
           for (int t = 0; t < 8; t++) old[t * 9] = float(g * A[t]), id[t * 9] = float(again[h]);
           again[h] = block + 1 < kBlocks && next < 0x1p-20 ? std::exp2(std::round(std::log2(next))) : 1;
@@ -516,6 +707,7 @@ class Prefill {
           put_two(f.old[0], old), put_two(f.out[0], out), put_two(f.change[0], change), put_tile(f.again, id);
         }
         flush(&piece, sizeof piece);
+        for (int h = 0; h < 2; h++) for (int i = 0; i < number; i += 8) flush(history[i / 8].before[side * 2 + h], size_t(std::min(8, number - i)) * 2 * kTile);
       }
     }
   }
@@ -530,6 +722,7 @@ class Prefill {
       for (int part = 0; part < 2; part++) for (int b = 0; b < kUnit / 16; b++) flush(mixed + ((size_t(pair) * 2 + part) * 32 + b * 2 + core) * kResultBytes, 2048);
       for (int i = 0; i < 16; i += 4) for (int s = 0; s < kUnit / 16; s++) flush(rows_at(rows, 24, s, 1024 + head * 16 + i), 1024);
       _mm_mfence();
+      alignas(64) uint8_t tiles[4][8 * kTile + 64];                // of 16 tokens: [4 of 32 numbers][8 tokens][8 numbers]
       for (int b = 0; b < kUnit / 8; b++) {
         alignas(64) float out[16][64];
         __m512 sum[4];
@@ -545,22 +738,23 @@ class Prefill {
         for (int i = 0; i < 16; i++) {
           const uint8_t* z = rows_at(rows, 24, b >> 1, 1024 + head * 16 + i) + (b & 1) * 128;
           const __m512 w = twice(&y.unit_norm[i * 8]);
-          uint8_t* to = x_at(x, 8, b >> 1, head * 16 + i) + (b & 1) * 4 * kTile;
+          uint8_t* to = tiles[i / 4] + ((b & 1) * 4 + i % 4) * kTile;
           for (int q = 0; q < 4; q++) {
             const __m512 v = wide(z + q * 32);
             put(to + q * 18, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(out[i] + q * 16), _mm512_mul_ps(sum[q], w)), _mm512_mul_ps(v, sigmoid(v))));
           }
-          flush(to, kTile);
         }
+        if (b & 1) for (int i = 0; i < 4; i++) stream(x_at(x, 8, b >> 1, head * 16 + i * 4), tiles[i], 8 * kTile);
       }
     }
   }
   // Queries, keys and values. l = kLayers: only the keys and values, of the layer that guesses
   void prepare_attention(Unit& u, int l) {
     const int passes = l == kLayers ? 4 : 20;
+    const Plot& p = *u.plot;
     const uint8_t* rows = u.rows.map<const uint8_t*>();
     uint8_t* const pieces = u.pieces.map<uint8_t*>();
-    const int k = l / 4, end = u.position + u.count;
+    const int k = l / 4, first = p.position / 32, last = (p.position + p.blocks * 8 + 31) / 32;  // of 32 positions
 #pragma omp parallel
     {
 #pragma omp for schedule(static)
@@ -574,19 +768,18 @@ class Prefill {
             for (int t = 0; t < 4; t++) { const __m512 v = wide(from + t * 32); _mm256_storeu_ps(y[t * 2] + r * 8, _mm512_castps512_ps256(v)), _mm256_storeu_ps(y[t * 2 + 1] + r * 8, _mm512_extractf32x8_ps(v, 1)); }
           }
         };
-        std::vector<Angles> angles;
-        for (int t = 0; t < 8; t++) angles.emplace_back(u.position + i * 8 + t);
+        const Angles* const angles = &u.angles[i * 8];
         read(l == kLayers ? 0 : 8192, 2048);
         for (int t = 0; t < 8; t++) {
-          if (i * 8 + t < u.skip || i * 8 + t >= u.count) continue;
-          for (int kv = 0; kv < kKv; kv++) {
-            const int at = u.position + i * 8 + t;
+          for (int kv = 0; kv < kKv && i < p.blocks && i * 8 + t >= p.skip; kv++) {
+            const int at = p.position + i * 8 + t;
+            if (!p.valid[i * 8 + t]) { m.clear(k, kv, at); continue; }
             float* key = m.key(k, kv, at);
             rms_norm(y[t] + kv * kHead, m.k_norm[k].data(), kHead, key), angles[t].turn(key);
             std::memcpy(m.value(k, kv, at), y[t] + 1024 + kv * kHead, kHead * 4);
           }
         }
-        if (l == kLayers || (l + 1 == kLayers && !m.guess)) continue;
+        if (l == kLayers || (l + 1 == kLayers && p.ends_early())) continue;
         read(0, 4096);
         const __m512 scale = _mm512_set1_ps(1.44269504f / 16);
         for (int h = 0; h < kHeads; h++) {
@@ -598,16 +791,14 @@ class Prefill {
         }
       }
 #pragma omp for schedule(static)
-      for (int i = 0; i < kKv * ((u.count + 7) / 8); i++) {
-        const int kv = i % kKv, eight = u.position / 8 + i / kKv;
-        for (int t = end; t < eight * 8 + 8; t++) m.clear(k, kv, t);
-        m.pack(k, kv, eight);
-      }
+      for (int i = 0; i < kKv * (last - first); i++) m.pack(p.slot, k, i % kKv, first + i / kKv, p.position / 8, p.position / 8 + p.blocks);
     }
   }
   // Compare the keys and values of a token with its residual in front of the layer.
   void check(Unit& u, int l) {
-    const int t = u.skip + static_cast<int>(m.checks.next() % (u.count - u.skip));
+    const int tokens = u.plot->blocks * 8;
+    int t = static_cast<int>(m.checks.next() % tokens);
+    while (!u.plot->valid[t]) t = (t + tokens - 1) % tokens;
     const uint8_t* rows = u.rows.map<const uint8_t*>();
     alignas(64) float x[kDim];
     for (int r = 0; r < kEights; r++) std::memcpy(x + r * 8, u.residual() + (size_t(t / 8) * kEights + r) * 64 + t % 8 * 8, 32);
@@ -627,18 +818,20 @@ class Prefill {
       flush(mine, 64 * kResultBytes);
       for (int i = 0; i < 32; i += 4) for (int s = 0; s < kUnit / 16; s++) flush(rows_at(rows, 20, s, 512 + h * 32 + i), 1024);
       _mm_mfence();
-      for (int b = 0; b < kUnit / 8; b++)
+      alignas(64) uint8_t tiles[8][8 * kTile + 64];                // of 16 tokens: [8 of 32 numbers][8 tokens][8 numbers]
+      for (int b = 0; b < kUnit / 8; b++) {
         for (int half = 0; half < 2; half++) {
           const uint8_t* from = mine + (b / 8 * 16 + (half * 4 + b % 4) * 2 + b / 4 % 2) * kResultBytes;
           const float* sums = reinterpret_cast<const float*>(from + 2048);
           for (int i = 0; i < 16; i++) {
             const int d8 = half * 16 + i;
             const uint8_t* g = rows_at(rows, 20, b >> 1, 512 + h * 32 + d8) + (b & 1) * 128;
-            uint8_t* to = x_at(x, 8, b >> 1, h * 32 + d8) + (b & 1) * 4 * kTile;
+            uint8_t* to = tiles[d8 / 4] + ((b & 1) * 4 + d8 % 4) * kTile;
             for (int q = 0; q < 4; q++) put(to + q * 18, _mm512_mul_ps(_mm512_div_ps(wide(from + i * 128 + q * 32), _mm512_loadu_ps(sums + q * 16)), sigmoid(wide(g + q * 32))));
-            flush(to, kTile);
           }
         }
+        if (b & 1) for (int i = 0; i < 8; i++) stream(x_at(x, 8, b >> 1, h * 32 + i * 4), tiles[i], 8 * kTile);
+      }
     }
   }
 
@@ -653,22 +846,25 @@ class Prefill {
     } else {
       run.set_arg(3, step == 0 ? y.in : step == 2 ? y.out : step == 3 ? y.forward : u.pieces);
       run.set_arg(4, step == 0 ? u.x : step == 1 ? u.pieces : step == 2 ? u.out_x : u.forward_x);
-      run.set_arg(5, k == kStates ? y.state : u.pieces);
+      run.set_arg(5, k == kStates ? y.slots[u.plot->slot].state : u.pieces);
       run.set_arg(6, step == 0 ? u.rows : step == 1 ? u.mixed : u.forward);
     }
     if (l < kLayers && step == 1) {
+      const Plot& plot = *u.plot;
       uint8_t* p = u.pieces.map<uint8_t*>();
-      const int size = k == kStates ? kDeltaPieces : 33, keys = (u.position + u.count + 31) / 32;
+      const int size = k == kStates ? 1 + 8 * (4 + 4 * (2 + plot.histories)) : 33, keys = (plot.position + plot.blocks * 8 + 31) / 32;
       for (int c = 0; c < kColumns; c++) {
         fill_plan(p + size_t(c) * size * kPieceBytes, k == kStates ? kDelta : kAttention, 0, 0);
         auto& plan = *reinterpret_cast<Plan*>(p + size_t(c) * size * kPieceBytes);
-        plan.keys = keys, plan.first = -u.position, _mm_clflushopt(&plan);
+        plan.keys = keys, plan.first = -plot.position, plan.shared = static_cast<int16_t>(plot.shared), plan.histories = static_cast<int16_t>(plot.histories);
+        plan.last = ((2u << (plot.common - 1) % 8) - 1) * 0x01010101u, std::memcpy(plan.start, plot.start, sizeof plan.start), _mm_clflushopt(&plan);
       }
-      if (k == kAttend) {
+      if (k == kStates) {
+        run.set_arg(1, state_code_[plot.histories]), run.set_arg(2, state_words_[plot.histories]);
+      } else {
         for (size_t at : lengths_) u.code.map<uint32_t*>()[at] = uint32_t(keys) * 8 * 576;
         u.code.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-        if (!y.keys) y.keys = xrt::bo(m.packed, m.packed.size() - Memory::place(l / 4, 0), Memory::place(l / 4, 0));
-        run.set_arg(5, y.keys);
+        run.set_arg(5, y.slots[plot.slot].keys);
       }
     }
     _mm_mfence();
@@ -690,7 +886,8 @@ class Prefill {
     } else if (l + 1 < kLayers) {
       add(u, results + kGates, layers_[l + 1].norm.data(), u.x.map<uint8_t*>());
     } else {
-      add_last(u, results + kGates, u.out_x.map<uint8_t*>());
+      answer(u, results + kGates);
+      if (u.plot->behind >= 0) add_last(u, results + kGates, u.out_x.map<uint8_t*>());
     }
   }
 
@@ -699,10 +896,12 @@ class Prefill {
   xrt::kernel kernel_;
   std::vector<uint32_t> words_[kKinds];
   std::vector<size_t> lengths_;                                    // where the instructions of the attention have the length of the keys
-  xrt::bo code_[kKinds], guess_in_, guess_keys_;                   // weights of the layer that guesses: 5120 -> 2560, keys and values
-  Layer layers_[kLayers];
+  xrt::bo code_[kKinds], state_code_[3];                           // state_code_: for the number of histories
+  uint32_t state_words_[3];
+  xrt::bo guess_in_, guess_keys_;                                  // weights of the layer that guesses: 5120 -> 2560, keys and values
   std::vector<float> both_;                                        // norm of the output * norm of the residual in the layer that guesses
-  int total_ = 0, behind_ = 0;                                     // tokens of the text, the token behind them
+  Layer layers_[kLayers];
+  int lengths_of_[kSlots] = {};                                    // the tokens of their common texts
   Unit units_[kUnits];
 };
 }  // namespace prefill

@@ -4,12 +4,12 @@ memory tiles, which keep it for all passes of a step. The instruction streams sh
     product PASSES WIDTH SHEETS     PASSES * 512 rows, WIDTH * 512 columns, SHEETS 4-bit numbers for a weight
     feed_forward SHEETS             the feed-forward block. SHEETS: of the second product
     attention                       the host writes the length of the keys into the stream: KEYS marks the places
-    delta                           the states of a layer
+    delta HISTORIES                 the states of a layer. HISTORIES: pieces for the questions
 Arguments of a run, all in pieces of 1,152 words unless they say otherwise:
     A  weights: [8 columns]{plan, [pass][sheet][512 columns][2 of 256 columns][2 of 32 rows]}, for the feed-forward block both products
     B  x: [chunk][16 of 32 columns][512 columns]
        attention: [8 columns]{plan, [64 tokens][2 pairs][2 cores][2] queries}
-       delta: [8 columns]{plan, [32 tokens]{[2 pairs] values of the first 64 numbers, [8 tokens][2 pairs] factors, [2 pairs] values of the last 64}}
+       delta: [8 columns]{plan, [32 tokens]{[2 pairs] values of the first 64 numbers, [8 tokens]{[HISTORIES], [2 pairs] factors}, [2 pairs] values of the last 64}}
     C  attention: keys and values, see KEY. delta: [8 columns][2 parts][2 pairs][16] states
     D  results in buffers of 576 words: product: [chunk][8 columns][pass][8]. feed_forward: x of the second product, then its results
        attention: [16 pairs][64 tokens][16]. delta: [16 pairs][2 parts][32]"""
@@ -241,12 +241,13 @@ with mlir_mod_ctx() as ctx:
                 start(received)
                 wait(received)
             else:
-                words, group = (1 + 8 * 12) * PIECE, 12 * PIECE
+                group = (4 + 4 * (2 + shape[0])) * PIECE
+                words = PIECE + 8 * group
                 for i in range(COLUMNS):
                     begin, state = i * words + PIECE, i * 64 * PIECE
                     fetch = lambda part: [line(C, state + part * 32 * PIECE, 32 * PIECE)]
-                    start([tasks(f"w{i}", [line(B, i * words, PIECE)] + fetch(0)), tasks(f"w{i}", [line(B, begin, 10 * PIECE, BdIteration(8, group))], 8), tasks(f"w{i}", fetch(1)),
-                           tasks(f"w{i}", [line(B, begin + 10 * PIECE, 2 * PIECE, BdIteration(8, group)), line(B, begin + 2 * PIECE, 8 * PIECE, BdIteration(8, group))], 8)])
+                    start([tasks(f"w{i}", [line(B, i * words, PIECE)] + fetch(0)), tasks(f"w{i}", [line(B, begin, group - 2 * PIECE, BdIteration(8, group))], 8), tasks(f"w{i}", fetch(1)),
+                           tasks(f"w{i}", [line(B, begin + group - 2 * PIECE, 2 * PIECE, BdIteration(8, group)), line(B, begin + 2 * PIECE, group - 4 * PIECE, BdIteration(8, group))], 8)])
                 received = [tasks(f"r{n}", [f(part) for part in range(2) for f in (lambda part: line(D, (n * 2 + part) * 32 * RESULT, 32 * RESULT),
                             lambda part: line(C, (n // 2 * 4 + part * 2 + n % 2) * 16 * PIECE, 32 * RESULT))], token=True) for n in range(PAIRS)]
                 start(received)

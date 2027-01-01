@@ -81,7 +81,7 @@ NOINLINE void gate(float *__restrict a, const float *__restrict b, const bfloat1
     a += 32, b += 32, sigmoid += 32;
   }
 }
-NOINLINE void gated_out(float *rows, int32 *work, int32 *to) {     // work: 4,096 bytes
+NOINLINE SMALL void gated_out(float *rows, int32 *work, int32 *to) {          // work: 4,096 bytes
   half_sigmoid(rows, (bfloat16 *)work);
   gate(rows, rows + kSets * kGroupFloats, (const bfloat16 *)work);
   for (int s = 0; s < kSets; s++) {
@@ -91,22 +91,22 @@ NOINLINE void gated_out(float *rows, int32 *work, int32 *to) {     // work: 4,09
   }
 }
 // ---------------------------------------------------------------- attention
-// The visible keys of 8 tokens x 8 keys: key <= token. d: position of the first token minus that of the first key, a multiple of 8
-INLINE aie::mask<64> visible(int d) {
+// The visible keys of 8 tokens x 8 keys: key <= token, of the same question or in front of all. token, key: blocks from the first one of the unit on
+INLINE aie::mask<64> visible(const Plan &p, int token, int key) {
   uint32_t low, high;
-  if (d == 0) low = 0x0f070301, high = 0xff7f3f1f;
-  else low = high = d > 0 ? 0xffffffff : 0;
+  if (token == key) low = 0x0f070301, high = 0xff7f3f1f;
+  else low = high = token <= key || (key >= p.shared && key < p.start[token]) ? 0 : key + 1 == p.shared ? p.last : 0xffffffff;
   return aie::mask<64>::from_uint32(low, high);
 }
-// 32 tokens and 32 keys. to = 2^(query * key - kLess), sums += to. The host has scaled the queries, and it divides by the sums. The largest query * key of a token
-// was between -9 and 40 with texts, and up to 139 in a model for pictures with the same layers. kLess keeps both within the range of a float.
+// 32 tokens and 32 keys. to = 2^(query * key - kLess), sums += to. The host has scaled the queries. With h2o, the largest query * key of a token is between -6 and 139:
+// kLess puts that into the middle of what a float can have. The host divides by the sums.
 constexpr float kLess = 48;
-NOINLINE void weigh(const int32 *q, const int32 *const *k, int32 *to, float *sums, int d, const void *ones) {
+NOINLINE void weigh(const int32 *q, const int32 *const *k, int32 *to, float *sums, const Plan &p, int token, int key) {
   float *const score = sums + 256;
-  const T one = get(ones);
+  const T one = get(p.ones);
   In queries((const bfp16ebs8 *)q);
   Out out((bfp16ebs8 *)to);
-  for (int t = 0; t < 4; t++, d += 8) {
+  for (int t = 0; t < 4; t++, token++) {
     A64 s0, s1, s2, s3;
     s0.from_vector(aie::broadcast<float, 64>(-kLess)), s1 = s0, s2 = s0, s3 = s0;
     for (int half = 0; half < 2; half++) {
@@ -125,10 +125,10 @@ NOINLINE void weigh(const int32 *q, const int32 *const *k, int32 *to, float *sum
     A64 n = load64(sums);
     ROLLED for (int i = 0; i < 4; i++) {
       A64 a;
-      a.from_vector(aie::select(aie::zeros<bfloat16, 64>(), aie::exp2<bfloat16>(aie::load_v<64>(score + i * 64)), visible(d - i * 8)));
-      const T p = tile(a);
-      n = mac_8x8_8x8T(p, one, n);
-      out.push(p);
+      a.from_vector(aie::select(aie::zeros<bfloat16, 64>(), aie::exp2<bfloat16>(aie::load_v<64>(score + i * 64)), visible(p, token, key + i)));
+      const T w = tile(a);
+      n = mac_8x8_8x8T(w, one, n);
+      out.push(w);
     }
     aie::store_v(sums, n.to_vector<float>());
     sums += 64;
@@ -153,13 +153,14 @@ NOINLINE void attend(const int32 *weights, const int32 *v, float *const *rows) {
   }
 }
 // ---------------------------------------------------------------- delta nets
-struct Link { uint8_t values[32][kTile], rows[16][kTile], change[8][kTile], identity[128]; };  // of this core: values of 4 blocks; k by rows and the updates of the last block
+// Of this core: values of 4 blocks; k by rows and the updates of the last block; updates of the blocks of a question
+struct Link { uint8_t values[32][kTile], rows[16][kTile], change[8][kTile], identity[128], own[kBeforeHere][8][kTile]; };
 // 8 columns and all rows of a state, 8 tokens:
 //   state = state * again + change * k (of the last block), p = state * k, r = state * q,  x = v - g A p,  out = g A r + x M,  change = x U
-NOINLINE void columns(float *__restrict state, const DeltaPiece *piece, const Factors *f, Link *link, int n, bfloat16 *out) {  // n: of the values
-  uint8_t *const change = link->change[n & 7];
+// before: of the `count` blocks of the question in front of this one: p += own * k k, r += own * k q. more: own, from kBeforeHere on. to: where the change goes
+NOINLINE void columns(float *__restrict state, const DeltaPiece *piece, const Factors *f, Link *link, int n, bfloat16 *out, const uint8_t *before, int count, const uint8_t *more, uint8_t *to) {  // n: of the values
   A64 p = aie::zeros<accfloat, 64>(), r = p;
-  const T one = get(link->identity), last = get(change), again = get(f->again);
+  const T one = get(link->identity), last = get(link->change[n & 7]), again = get(f->again);
   In in((const bfp16ebs8 *)piece->rows), by_rows((const bfp16ebs8 *)link->rows);
   const float *__restrict from = state;
   for (int i = 0; i < 16; i++) chess_prepare_for_pipelining {
@@ -179,6 +180,13 @@ NOINLINE void columns(float *__restrict state, const DeltaPiece *piece, const Fa
     r = mac_8x8_8x8T(lo, q, r);
     r = mac_8x8_8x8T(hi, q2, r);
   }
+  const uint8_t *own = link->own[0][n & 7];
+  ROLLED for (int i = 0; i < count; i++) {
+    const T d = get(own);
+    p = mac_8x8_8x8T(d, get(before), p);
+    r = mac_8x8_8x8T(d, get(before + kTile), r);
+    own = i + 1 == kBeforeHere ? more + (n & 7) * kTile : own + sizeof link->own[0], before += 2 * kTile;
+  }
   In g((const bfp16ebs8 *)f->old);
   const T old = g.pop(), old2 = g.pop(), m = g.pop(), m2 = g.pop(), u = g.pop(), u2 = g.pop();
   const T p1 = tile(p), p2 = tile(A64(msc_8x8_8x8T(p1, one, p))), r1 = tile(r), r2 = tile(A64(msc_8x8_8x8T(r1, one, r)));
@@ -197,8 +205,8 @@ NOINLINE void columns(float *__restrict state, const DeltaPiece *piece, const Fa
   A64 d = mul_8x8_8x8T(x1, u);
   d = mac_8x8_8x8T(x2, u, d);
   d = mac_8x8_8x8T(x1, u2, d);
-  Out to((bfp16ebs8 *)change);
-  to.push(tile(d));
+  Out result((bfp16ebs8 *)to);
+  result.push(tile(d));
 }
 // 8 columns and 64 rows: to = state + change * k
 NOINLINE SMALL void update(const float *__restrict state, const uint8_t *change, const uint8_t *rows, float *__restrict to) {
@@ -253,11 +261,10 @@ NOINLINE SMALL void attention(Core &c) {
     for (int i = 0; i < 4; i++) c.fetch(2, c.own, 0, i == c.side * 2 + c.second ? kPieceBytes : 0);  // queries
     for (int i = 0; i < 8; i++) clear(c.rows[i], 16);
     clear(c.sums, 4);
-    int d = pass * 64 + c.second * 32 - c.p.first;
-    for (int i = 0; i < c.p.keys; i++, d -= 32) {
+    for (int i = 0, key = c.p.first >> 3; i < c.p.keys; i++, key += 4) {
       const int32 *k[2];
       k[0] = c.take(), k[1] = c.take();
-      weigh(c.own, k, chance, c.sums, d, c.p.ones);
+      weigh(c.own, k, chance, c.sums, c.p, pass * 8 + c.second * 4, key);
       c.used(), c.used();
       for (int half = 0; half < 2; half++) {
         attend(chance, c.take(), c.rows + half * 4);
@@ -272,30 +279,33 @@ NOINLINE SMALL void attention(Core &c) {
     }
   }
 }
+NOINLINE SMALL void block8(Core &c, Link *link, int block, bfloat16 *out) {
+  const int count = block - c.p.start[block];
+  const DeltaPiece *piece = (const DeltaPiece *)c.take();
+  const bool mine = block >= c.p.shared;                           // of a question: the state does not change
+  uint8_t *const before = (uint8_t *)c.sums, *const more = before + kMoreAt, *to = !mine || count >= kBefore ? link->change[0] : count < kBeforeHere ? link->own[count][0] : more + (count - kBeforeHere) * sizeof link->own[0];
+  for (int i = 0; i < 8; i++, out += 64, to += kTile) columns(c.rows[i], piece, piece->factors + c.second, link, block % 4 * 8 + i, out, before, count, more, to);
+  if (mine) clear((float *)link->rows, 5);                         // and the first updates: nobody needs them any more
+  else turn(piece, link);
+  c.used();
+}
 NOINLINE SMALL void delta(Core &c) {
   Link *const link = (Link *)c.own;
   const int from = c.second * kResultBytes;
   for (int part = 0; part < 2; part++) {
     for (int i = 0; i < 16; i++) c.fetch(2, c.rows[i & 7], from, i >> 3 == c.side ? 2048 : 0);
-    clear((float *)link->rows, 7);                                 // no update in front of the first block. 64 bytes too many: before the identity
+    clear((float *)link->rows, 5);                                 // no update in front of the first block
     copy(c.p.ones, link->identity, 128);
     bfloat16 *out = nullptr;
     for (int block = 0; block < kUnit / 8; block++) {
       if (block % 4 == 0)
         for (int i = 0; i < 2; i++) c.fetch(1, link->values, from, i == c.side ? kResultBytes : 0);
-      for (int side = 0; side < 2; side++) {
-        const DeltaPiece *piece = (const DeltaPiece *)c.take();
-        if (side == c.side) {
-          const Factors *f = piece->factors + c.second;
-          if (block % 2 == 0) out = (bfloat16 *)c.r.take();
-          for (int i = 0; i < 8; i++, out += 64) {
-            columns(c.rows[i], piece, f, link, block % 4 * 8 + i, out);
-          }
-          turn(piece, link);
-          if (block % 2) c.r.give();
-        }
-        c.used();
-      }
+      if (block % 2 == 0) out = (bfloat16 *)c.r.take();
+      for (int i = 0; i < c.p.histories; i++) c.fetch(1, (uint8_t *)c.sums + i * kHistoryBytes, (c.side * 2 + c.second) * kHistoryBytes, i ? kMoreAt - kHistoryBytes : kHistoryBytes);
+      for (int side = 0; side < 2; side++)
+        if (side == c.side) block8(c, link, block, out + block % 2 * 512);
+        else c.fetch(1, out, 0, 0);
+      if (block % 2) c.r.give();
     }
     for (int i = 0; i < 16; i++) {                                 // with the last update
       update(c.rows[i >> 1] + (i & 1) * 512, link->change[i >> 1], link->rows[(i & 1) * 8], (float *)c.r.take());

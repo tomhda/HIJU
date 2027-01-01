@@ -8,7 +8,7 @@ import numpy as np
 from tokenizers import Tokenizer
 import lfm3, qwen35
 from lfm3 import PREDICT, Copies
-from models import DEFAULT, MODELS
+from models import CHATS, DEFAULT
 
 GRAY, NORMAL = ("\x1b[90m", "\x1b[0m") if sys.stdout.isatty() else ("", "")
 if GRAY:
@@ -154,10 +154,10 @@ class Chat:
 
 
 def main():
-    usual = ", ".join(f"{m.usual.temperature:g} for {m.name}" + (f" or {m.direct.temperature:g} with --no-think" if m.direct != m.usual else "") for m in MODELS.values())
+    usual = ", ".join(f"{m.usual.temperature:g} for {m.name}" + (f" or {m.direct.temperature:g} with --no-think" if m.direct != m.usual else "") for m in CHATS.values())
     p = argparse.ArgumentParser()
     p.add_argument("question", nargs="*")
-    p.add_argument("--model", choices=MODELS, default=DEFAULT)
+    p.add_argument("--model", choices=CHATS, default=DEFAULT)
     p.add_argument("--no-think", action="store_true")
     p.add_argument("--max-tokens", type=int, help="default: until the context is full")
     p.add_argument("--context", type=int, default=4096)
@@ -165,7 +165,7 @@ def main():
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--draft", action="store_true", help="LFM3-1.7B only: guess with the draft model DFlash2. Faster, needs more memory")
     args = p.parse_args()
-    model = MODELS[args.model]
+    model = CHATS[args.model]
     if args.draft and not model.draft:
         p.error("--draft is for LFM3-1.7B only")
     draft = model.local / "draft.gguf" if args.draft else None

@@ -55,10 +55,13 @@ def prebuilt(model):
 
 
 if __name__ == "__main__":
-    model = MODELS[choose(sys.argv[1:], "--draft")]
+    model = MODELS[choose(sys.argv[1:], "--draft", models=MODELS)]
     if "--draft" in sys.argv[1:] and not model.draft:
         raise SystemExit("--draft is for LFM3-1.7B only")
-    fetch("model.gguf", *model.weights, model.local)
+    if model.weights:
+        fetch("model.gguf", *model.weights, model.local)
+    else:
+        print(f"The weights of {model.name} are not downloaded: make them with convert.py")
     if model.guess:
         fetch("guess.gguf", *model.guess, model.local)
     fetch("tokenizer.json", *model.tokenizer, model.local)

@@ -10,12 +10,14 @@
 #include <xrt/experimental/xrt_xclbin.h>
 #include <array>
 #include <atomic>
+#include <numeric>
 
 namespace {
 #include "check.h"
 #include "qwen35_weights.h"
 
 constexpr int kKeyBlock = kPieces * kChunkBytes, kKeyBlocks = kPositions / 32;  // the keys and values of 32 positions
+constexpr int kSlots = 4;                                          // for texts that stay in memory, see Prefill
 constexpr bool delta(int l) { return l % 4 < 3; }                  // the other layers have attention
 constexpr int in_chunks(int l) { return kIn[!delta(l)] * kGroups; }  // of the products in front of a DeltaNet or of the attention
 constexpr int out_chunks(int l) { return 8 * kGroups * (delta(l) ? kOutParts : 1); }
@@ -29,11 +31,13 @@ void finish(xrt::run& run, const char* name) {
   const auto state = run.wait(std::chrono::milliseconds(2000));
   require(state == ERT_CMD_STATE_COMPLETED, std::string("NPU run failed: ") + name + " state " + std::to_string(state));
 }
-struct Angles {                                                    // the rotary embedding of a position
+struct Angles {                                                    // the rotary embedding of a position in time, height and width: its numbers take turns
   float cos[kRotated], sin[kRotated];
-  explicit Angles(int position) {
+  Angles() = default;
+  explicit Angles(int at) : Angles(std::array{at, at, at}.data()) {}  // of text
+  explicit Angles(const int* at) {
     static const auto speed = [] { std::array<double, kRotated> s; for (int i = 0; i < kRotated; i++) s[i] = std::pow(kTheta, -double(i) / kRotated); return s; }();
-    for (int i = 0; i < kRotated; i++) cos[i] = float(std::cos(position * speed[i])), sin[i] = float(std::sin(position * speed[i]));
+    for (int i = 0; i < kRotated; i++) cos[i] = float(std::cos(at[i % 3] * speed[i])), sin[i] = float(std::sin(at[i % 3] * speed[i]));
   }
   void turn(float* v) const {
     for (int i = 0; i < kRotated; i += 16) {
@@ -56,7 +60,7 @@ struct Memory {
   RowSums sums[kPeriods];                                          // of their keys and values
   Checks checks;
   std::vector<float> keys, values;                                 // [attention][key head][position][kHead]
-  xrt::bo packed;                                                  // [key head][attention][32 positions][kKeyBlock], then the same for the layer that guesses
+  xrt::bo slots[kSlots], &packed = slots[0];                       // [key head][attention][32 positions][kKeyBlock], then the same for the layer that guesses. packed: that of the decoder
 
   Memory(const std::string& path, const std::string& guess_path) : file(path) {
     table = file.at("token_embd.weight", 14, {kDim, kVocab}).data;
@@ -86,21 +90,25 @@ struct Memory {
   float* value(int k, int kv, int at) { return &values[((size_t(k) * kKv + kv) * kPositions + at) * kHead]; }
   void clear(int k, int kv, int at) { std::fill_n(key(k, kv, at), kHead, 0.f), std::fill_n(value(k, kv, at), kHead, 0.f); }
   static size_t place(int k, int kv) { return (k < kPeriods ? size_t(kv) * kPeriods + k : size_t(kKv) * kPeriods + kv) * kKeyBlocks * kKeyBlock; }
-  // Keys and values of 8 positions: k [32 of 8 numbers][4 of 8 keys][8 keys][8], what is left of k, v [32 of 8 numbers][4 of 8 keys][8][8 keys]
-  void pack(int k, int kv, int eight) {
+  // Keys and values of 32 positions, those from `begin` to `end` (8 positions each): k [32 of 8 numbers][4 of 8 keys][8 keys][8], what is left of k, v [32 of 8 numbers][4 of 8 keys][8][8 keys]
+  void pack(int slot, int k, int kv, int block, int begin, int end) {
     constexpr int kTile = 72;
-    const float *a = key(k, kv, eight * 8), *v = value(k, kv, eight * 8);
-    uint8_t* to = packed.map<uint8_t*>() + place(k, kv) + size_t(eight / 4) * kKeyBlock + eight % 4 * kTile;
-    for (int i = 0; i < kHead / 8; i++, to += 4 * kTile) {
-      for (int t = 0; t < 8; t += 2) {
-        put(to + t * 9, put(to + kChunkBytes + t * 9, _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(a + t * kHead + i * 8)), _mm256_loadu_ps(a + (t + 1) * kHead + i * 8), 1)));
-        alignas(64) float r[16];
-        for (int j = 0; j < 16; j++) r[j] = v[j % 8 * kHead + i * 8 + t + j / 8];
-        put(to + 2 * kChunkBytes + t * 9, _mm512_load_ps(r));
-      }
-      for (int piece = 0; piece < kPieces; piece++) flush(to + piece * kChunkBytes, kTile);
+    uint8_t* const all = slots[slot].map<uint8_t*>() + place(k, kv) + size_t(block) * kKeyBlock;
+    for (int eight = std::max(block * 4, begin); eight < std::min(block * 4 + 4, end); eight++) {
+      const float *a = key(k, kv, eight * 8), *v = value(k, kv, eight * 8);
+      uint8_t* to = all + eight % 4 * kTile;
+      for (int i = 0; i < kHead / 8; i++, to += 4 * kTile)
+        for (int t = 0; t < 8; t += 2) {
+          put(to + t * 9, put(to + kChunkBytes + t * 9, _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_loadu_ps(a + t * kHead + i * 8)), _mm256_loadu_ps(a + (t + 1) * kHead + i * 8), 1)));
+          alignas(64) float r[16];
+          for (int j = 0; j < 16; j++) r[j] = v[j % 8 * kHead + i * 8 + t + j / 8];
+          put(to + 2 * kChunkBytes + t * 9, _mm512_load_ps(r));
+        }
     }
+    if (end - begin > 1) return flush(all, kKeyBlock);
+    for (int i = 0; i < kHead / 8; i++) for (int piece = 0; piece < kPieces; piece++) flush(all + (i * 4 + begin % 4) * kTile + piece * kChunkBytes, kTile);
   }
+  void pack(int k, int kv, int eight) { pack(0, k, kv, eight / 4, eight, eight + 1); }
 };
 
 // The projection of the layer that guesses, on the CPU: the inputs with 8 bits for every 32 of them, times 4-bit weights
@@ -155,7 +163,7 @@ struct Sampling {
 // ---------------------------------------------------------------- one token or two in a run
 class Decoder {
  public:
-  int position = 0;                                                // tokens in the context
+  int position = 0, shift = 0;                                     // tokens in the context; the place of the next one in the text minus that: other than 0 behind a picture
 
   Decoder(Memory& memory, const std::string& folder) : m(memory) {
     const xrt::xclbin bin(read_file(folder + "/decode.xclbin"));
@@ -197,6 +205,8 @@ class Decoder {
     if (logits) refine(p, count - 1, logits);
     finish();
   }
+  // Append one token or two. rows: [token][kDim], the inputs of the output layer
+  void read(const int* tokens, int count, float* rows) { advance(programs_[kPlain], tokens, count, count), std::memcpy(rows, after_, count * sizeof after_[0]), finish(); }
   // Append tokens[0], and tokens[1] if it is the token drawn behind tokens[0]. out[i]: the token drawn behind token i. Returns whether tokens[1] was right.
   int follow(const int* tokens, int count, int* out, const Sampling& how) {
     require(how.temperature >= 0 && how.penalty >= 1 && how.presence >= 0 && how.top_p > 0 && how.top_k >= 1 && how.top_k + how.banned_count <= 1024, "unexpected sampling parameters");
@@ -215,6 +225,8 @@ class Decoder {
     if (count > 1 && !right) back();
     return right;
   }
+  // The second token of the last run does not count.
+  void back() { last_ = 1, position--, pending_ = std::min(pending_, 1), forget(kPeriods); }
   // A guess for the token behind `token`, which comes next. -1: there is none
   int guess(int token) {
     if (!m.guess || pending_ == 0 || guessed_ + pending_ != position) return -1;
@@ -422,7 +434,7 @@ class Decoder {
       const auto back = [&](int i) { return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(t.x + g * 32 + i))), 16)); };
       t.sums[g] = -136 * _mm512_reduce_add_ps(_mm512_add_ps(back(0), back(16)));
     }
-    const Angles angles(at);
+    const Angles angles(at + shift);
     std::memcpy(t.cos, angles.cos, sizeof t.cos), std::memcpy(t.sin, angles.sin, sizeof t.sin);
     t.tokens = last_, t.position = first, t.pieces = p.pieces * kPieces, t.periods = p.periods, t.first = guesses ? 0 : p.periods;
     for (int c = 0; c < kCores; c++) {
@@ -539,7 +551,7 @@ class Decoder {
     _mm_mfence();
     for (int i = 0; i < 2; i++) rows(from + i * 2 * kCores, kKv * kHead, y[i]);
     if (h) rows(h, kDim, x), rms_norm(x, m.in_norm[k].data(), kDim, x), *error = m.sums[k].error(RowSums::kAll, x, [&](size_t i) { return _mm256_load_ps(y[0] + i * 8); });
-    const Angles angles(at);
+    const Angles angles(at + shift);
     for (int kv = 0; kv < kKv; kv++) {
       float* const key = m.key(k, kv, at);
       rms_norm(y[0] + kv * kHead, m.k_norm[k].data(), kHead, key), angles.turn(key);
@@ -548,8 +560,6 @@ class Decoder {
       m.pack(k, kv, at / 8);
     }
   }
-  // The second token of the last run does not count.
-  void back() { last_ = 1, position--, pending_ = std::min(pending_, 1), forget(kPeriods); }
   // Clear the keys and values from `position` on, up to a multiple of 8. They would change those before them: 8 positions share exponents.
   void forget(int attentions) {
     if (position % 8 == 0) return;
@@ -736,7 +746,7 @@ class Model {
       : context_(context), threads_(with(context, threads)), memory_(path, guess), decoder_(memory_, kernels), prefill_(memory_, kernels) {}
   int saved() const { return static_cast<int>(text_.size()); }     // the tokens in front of this position came from prompt()
   int position() const { return decoder_.position; }
-  void reset() { text_.clear(), decoder_.go_on(0), old_ = true; }
+  void reset() { text_.clear(), decoder_.shift = 0, decoder_.go_on(0), old_ = true; }
   void restore() { decoder_.go_on(saved()), old_ = true; }
   // Append tokens to the context, which has to be at saved(). behind: the token that comes next, or -1
   void prompt(const int* tokens, int count, int behind) {
@@ -746,7 +756,10 @@ class Model {
     const int start = saved();
     use([&] {
       text_.insert(text_.end(), tokens, tokens + count);
-      prefill_.run(text_, start, behind < 0 ? tokens[count - 1] : behind);
+      std::vector<Prefill::Token> all;
+      for (int at = 0; at < saved(); at++) all.push_back({text_[at], nullptr, {at, at, at}});
+      const Prefill::Job job{0, all.data(), start, saved(), nullptr, 0, nullptr, 0, nullptr, memory_.guess ? behind < 0 ? tokens[count - 1] : behind : -1};
+      prefill_.run(&job, 1);
       return 0;
     });
     decoder_.go_on(saved()), old_ = true;
@@ -765,6 +778,25 @@ class Model {
     return use([&] { return states(), decoder_.follow(tokens, count, out, how); });
   }
   int guess(int token) { return valid(&token, 1), use([&] { return decoder_.guess(token); }); }
+
+  // Questions behind common texts, and replies. They end the conversation when they use slot 0: reset() starts another one.
+  void ask(const Prefill::Job* jobs, int count) {
+    for (int i = 0; i < count; i++) if (jobs[i].slot == 0) reset();
+    use([&] { return prefill_.run(jobs, count), 0; });
+  }
+  void copy(int from, int to) {
+    if (to == 0) reset();
+    use([&] { return prefill_.copy(from, to), 0; });
+  }
+  // The decoder goes on behind the `count` tokens of slot 0. place: of the next token in the text
+  void go_on(int count, int place) { use([&] { return prefill_.hand_over(decoder_), decoder_.shift = place - count, decoder_.go_on(count), old_ = false, 0; }); }
+  void next(const int* tokens, int count, float* rows) { check(tokens, count), use([&] { return decoder_.read(tokens, count, rows), 0; }); }
+  void drop() { use([&] { return decoder_.back(), 0; }); }
+  // The logits of some tokens, or with ids = null of the first `count`. x: an input of the output layer
+  void logits(const float* x, const int* ids, int count, float* out) const {
+#pragma omp parallel for schedule(static) if (count > 1000)
+    for (int i = 0; i < count; i++) out[i] = dot6(memory_.table + size_t(ids ? ids[i] : i) * kRow6, x);
+  }
 
  private:
   template <class F> int use(F f) {                                // the NPU
@@ -831,3 +863,29 @@ API int lfm3_follow(void* m, const int* tokens, int count, int* out, const int* 
 }
 // The guess + 1. 0: there is none
 API int lfm3_guess(void* m, int token) { return guard([&] { return static_cast<Model*>(m)->guess(token) + 1; }, -1); }
+
+// See Prefill::run. ids: of the common text, then of the questions. at: [token][3]. picture: the row of `rows` for a token, or -1
+struct Ask { int slot; const int *ids, *at, *picture; const float* rows; int start, common; const int* lengths; int questions; const int* places; int count; float* out; };
+API int hiju_ask(void* m, const Ask* asks, int count) {
+  return guard([&] {
+    std::vector<std::vector<Prefill::Token>> tokens(count);
+    std::vector<Prefill::Job> jobs;
+    for (int i = 0; i < count; i++) {
+      const Ask& a = asks[i];
+      const int all = std::accumulate(a.lengths, a.lengths + a.questions, a.common);
+      for (int t = 0; t < all; t++) {
+        require(a.ids[t] >= 0 && a.ids[t] < kVocab, "token out of range");
+        tokens[i].push_back({a.ids[t], a.picture[t] < 0 ? nullptr : a.rows + size_t(a.picture[t]) * kDim, {a.at[t * 3], a.at[t * 3 + 1], a.at[t * 3 + 2]}});
+      }
+      jobs.push_back({a.slot, tokens[i].data(), a.start, a.common, a.lengths, a.questions, a.places, a.count, a.out, -1});
+    }
+    return static_cast<Model*>(m)->ask(jobs.data(), count), 0;
+  }, -1);
+}
+API int hiju_copy(void* m, int from, int to) { return guard([&] { return static_cast<Model*>(m)->copy(from, to), 0; }, -1); }
+API int hiju_go_on(void* m, int count, int place) { return guard([&] { return static_cast<Model*>(m)->go_on(count, place), 0; }, -1); }
+// Read one token or two behind them. rows: [token][kDim], for hiju_logits()
+API int hiju_next(void* m, const int* tokens, int count, float* rows) { return guard([&] { return static_cast<Model*>(m)->next(tokens, count, rows), 0; }, -1); }
+// The second token of the last call does not count.
+API int hiju_drop(void* m) { return guard([&] { return static_cast<Model*>(m)->drop(), 0; }, -1); }
+API void hiju_logits(void* m, const float* x, const int* ids, int count, float* out) { static_cast<Model*>(m)->logits(x, ids, count, out); }
