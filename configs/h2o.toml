@@ -18,7 +18,7 @@ q4_1_layers = 4
 [files]                                    # convert.py makes the weights
 tokenizer = ["https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/tokenizer.json",
              "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"]
-prebuilt = ["HIJU-H2O-Lightning-4B-win-x64.zip", "6bbf7117ac25fdc10ed4f70752f96f388c310a5ee1f3468b1cd0ed522362a964"]
+prebuilt = ["HIJU-H2O-Lightning-4B-win-x64.zip", "31932fd13d4f7f6c85f157dd65b77a000fc6db460f3cf4d039733c5a18944cfb"]
 
 [vision]
 # The sizes of pictures that have instruction streams, after the scaling of the model: to multiples of 32, and to at most 1,638,400 pixels with the usual settings.

@@ -19,6 +19,7 @@ two_way = true                             # the attention of a token sees the w
 [files]                                    # convert.py makes the weights
 tokenizer = ["https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2/resolve/281b36bf3a1107754a1c9ad5ae30851ac83579c3/tokenizer.json",
              "2f4dd754486e96054d0c841ddde816748be0116cbbc8ba8b5311ae4853432a21"]
+prebuilt = ["HIJU-pplx-decider-flash-v1.2-win-x64.zip", "a86f769654fcf04e1f50c90ac88fc6ad6f1f98d0ce93c6e1ae93aa1ce2b52e93"]
 
 [vision]
 # The sizes of pictures that have instruction streams, after the scaling of the model: to multiples of 32, and to at most 1,638,400 pixels.
