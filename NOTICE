@@ -16,3 +16,5 @@ The weights of Qwen3-1.7B are downloaded from Unsloth and the tokenizer from Qwe
 The weights of Qwen3.5-4B are downloaded from Unsloth, its MTP layer from ggml-org and the tokenizer from Qwen. They are available under the Apache License 2.0.
 The weights of H2O-Lightning-4B are not downloaded: convert.py makes them from the files of H2O.ai, which trained Qwen3.5-4B further. The tokenizer is downloaded from Qwen.
 Copyright 2026 H2O.ai, Inc. Copyright 2026 Alibaba Cloud. They are available under the Apache License 2.0.
+The weights of pplx-decider-flash-v1.2 are not downloaded: convert.py makes them from the files of Perplexity, which trained Qwen3.5-4B further. The tokenizer is downloaded from Perplexity.
+Copyright 2026 Alibaba Cloud. They are available under the Apache License 2.0.

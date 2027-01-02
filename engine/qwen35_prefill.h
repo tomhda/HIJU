@@ -4,11 +4,13 @@
 // convolutions, rotary embeddings and the factors of the DeltaNets. A layer has four steps on the NPU with the work of the host between them. The units go
 // through the steps one behind the other: the host prepares the next step of one while the NPU works on others. A tile holds 8 tokens x 8 numbers; a
 // residual is [32 of 8 tokens][kEights of 8 numbers] tiles.
+// With attention in two directions (kTwoWay), every token sees the whole text. Then all units of a text take a step before the next one starts, and the
+// attention of a layer waits for the keys and values of all of them.
 #pragma once
 
 namespace prefill {
 #include "../npu/qwen35/prefill_layout.h"
-constexpr int kEights = kDim / 8, kUnits = 4, kSides = 2, kStateHeads = 32;
+constexpr int kEights = kDim / 8, kUnits = kTwoWay ? kPositions / kUnit : 4, kSides = 2, kStateHeads = 32;
 enum { kInDelta, kInFull, kStates, kAttend, kOutDelta, kOutFull, kForward2, kForward, kGuessIn, kGuessKeys, kKinds };  // steps. The last two: for the layer that guesses
 constexpr const char* kNames[kKinds] = {"in_delta", "in_attention", "delta0", "attention", "out_delta", "out_attention", "feed_forward_sum", "feed_forward", "guess_in", "guess_keys"};
 constexpr size_t kRowsOf512 = size_t(kColumns) * 8 * kResultBytes;  // the results of a pass for a chunk
@@ -55,25 +57,19 @@ class Prefill {
     const xrt::xclbin bin(read_file(folder + "/prefill.xclbin"));
     context_ = xrt::hw_context(m.device, m.device.register_xclbin(bin));
     kernel_ = xrt::kernel(context_, bin.get_kernels().at(0).get_name());
-    for (int k = 0; k < kKinds; k++) {
+    for (int k = 0; k < (kTwoWay ? kGuessIn : kKinds); k++) {
       const auto bytes = read_file(folder + "/prefill_" + kNames[k] + ".bin");
       words_[k].resize(bytes.size() / 4), std::memcpy(words_[k].data(), bytes.data(), bytes.size());
       code_[k] = instructions(k);
     }
-    for (int h = 0; h < 3; h++) {
+    for (int h = 0; h < (kTwoWay ? 1 : 3); h++) {
       const auto bytes = read_file(folder + "/prefill_delta" + std::to_string(h) + ".bin");
       state_words_[h] = uint32_t(bytes.size() / 4), state_code_[h] = xrt::bo(m.device, bytes.size(), xrt::bo::flags::cacheable, kernel_.group_id(1));
       std::memcpy(state_code_[h].map<char*>(), bytes.data(), bytes.size()), state_code_[h].sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
     for (size_t i = 0; i < words_[kAttend].size(); i++) if (words_[kAttend][i] == kKeyMark) lengths_.push_back(i);
     require(lengths_.size() == kColumns, "the instructions do not match npu/qwen35/prefill_graph.py");
-    for (Unit& u : units_) {
-      u.x = buffer(size_t(2) * 16 * 5 * kPieceBytes, 1), u.rows = buffer(2 * 24 * kRowsOf512, 3);
-      u.pieces = buffer(kMostPieces * kColumns * kPieceBytes, 1), u.mixed = buffer(size_t(16) * 64 * kResultBytes, 3);
-      u.out_x = buffer(size_t(2) * 16 * 10 * kPieceBytes, 1), u.forward_x = buffer(size_t(2) * 16 * 5 * kPieceBytes, 1), u.forward = buffer(kGates + 2 * 5 * kRowsOf512, 3);
-      u.code = instructions(kAttend);
-      for (auto* b : {&u.x, &u.rows, &u.pieces, &u.mixed, &u.out_x, &u.forward_x, &u.forward}) std::memset(b->map<char*>(), 0, b->size()), b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    }
+    for (int i = 0; i < 4; i++) make(units_[i]);
     for (int l = 0; l < kLayers; l++) load(l);
     if (m.guess) {
       load_guess(), both_.resize(kDim);
@@ -93,6 +89,7 @@ class Prefill {
   void run(const Job* jobs, int count) {
     try {
       std::vector<Plot> plots;
+      require(!kTwoWay || (count == 1 && jobs[0].questions == 0 && jobs[0].start == 0), "with attention in two directions, one whole text at a time");
       for (int i = 0; i < count; i++) {
         for (int j = 0; j < i; j++) require(jobs[j].slot != jobs[i].slot && jobs[j].slot != 0, "jobs need slots of their own, slot 0 at the end");
         plan(jobs[i], plots);
@@ -220,18 +217,22 @@ class Prefill {
   }
   void read(const std::vector<Plot>& plots) {
     size_t next = 0;
+    const auto go_on = [&](Unit& u) {
+      launch(u, u.step / 4, u.step % 4);
+      if (u.step % 4 == 0 && u.step < kLayers * 4 && delta(u.step / 4)) rates(u, u.step / 4);
+    };
     const auto load_unit = [&](Unit& u) {
       u.step = -1;
       if (next == plots.size()) return;
       u.plot = &plots[next++], u.step = 0;
       begin_unit(u);
-      launch(u, 0, 0);
-      if (delta(0)) rates(u, 0);
+      go_on(u);
     };
     const int used = static_cast<int>(std::min<size_t>(kUnits, plots.size()));
+    for (int i = 0; i < used; i++) if (!units_[i].x) make(units_[i]);
     for (int i = 0; i < used; i++) load_unit(units_[i]);
     for (bool busy = true, started = false; busy;) {
-      const bool spread_out = !started;                            // at the start, a unit waits until it is one step behind the one before
+      const bool spread_out = !started && !kTwoWay;                // at the start, a unit waits until it is one step behind the one before
       busy = false, started = true;
       for (int i = 0; i < used; i++) {
         Unit& u = units_[i];
@@ -245,9 +246,9 @@ class Prefill {
         host(u, at / 4, at % 4);
         if (at == u.plot->last()) { load_unit(u); continue; }
         u.step = at + 1;
-        launch(u, u.step / 4, u.step % 4);
-        if (u.step % 4 == 0 && u.step < kLayers * 4 && delta(u.step / 4)) rates(u, u.step / 4);
+        if (!kTwoWay || kind(u.step / 4, u.step % 4) != kAttend) go_on(u);
       }
+      for (int i = 0; i < used && kTwoWay; i++) if (units_[i].step >= 0 && !units_[i].run) go_on(units_[i]);  // the keys and values of all units are there now
     }
   }
   struct State {                                                   // of a layer and a common text
@@ -287,6 +288,13 @@ class Prefill {
     float* residual() { return reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(h.data()) + 63) & ~uintptr_t(63)); }
   };
 
+  void make(Unit& u) {                                             // its buffers
+    u.x = buffer(size_t(2) * 16 * 5 * kPieceBytes, 1), u.rows = buffer(2 * 24 * kRowsOf512, 3);
+    u.pieces = buffer(kMostPieces * kColumns * kPieceBytes, 1), u.mixed = buffer(size_t(16) * 64 * kResultBytes, 3);
+    u.out_x = buffer(size_t(2) * 16 * 10 * kPieceBytes, 1), u.forward_x = buffer(size_t(2) * 16 * 5 * kPieceBytes, 1), u.forward = buffer(kGates + 2 * 5 * kRowsOf512, 3);
+    u.code = instructions(kAttend);
+    for (auto* b : {&u.x, &u.rows, &u.pieces, &u.mixed, &u.out_x, &u.forward_x, &u.forward}) std::memset(b->map<char*>(), 0, b->size()), b->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  }
   xrt::bo buffer(size_t bytes, int argument) { return xrt::bo(m.device, bytes, xrt::bo::flags::host_only, kernel_.group_id(3 + argument)); }
   xrt::bo instructions(int k) {
     xrt::bo bo(m.device, words_[k].size() * 4, xrt::bo::flags::cacheable, kernel_.group_id(1));
@@ -852,11 +860,12 @@ class Prefill {
     if (l < kLayers && step == 1) {
       const Plot& plot = *u.plot;
       uint8_t* p = u.pieces.map<uint8_t*>();
-      const int size = k == kStates ? 1 + 8 * (4 + 4 * (2 + plot.histories)) : 33, keys = (plot.position + plot.blocks * 8 + 31) / 32;
+      const int size = k == kStates ? 1 + 8 * (4 + 4 * (2 + plot.histories)) : 33, keys = ((kTwoWay ? plot.common : plot.position + plot.blocks * 8) + 31) / 32;
+      const int away = kTwoWay && k == kAttend ? 2 * kPositions : 0;  // the kernel hides the keys behind a token: with such numbers, all keys are in front of all tokens
       for (int c = 0; c < kColumns; c++) {
         fill_plan(p + size_t(c) * size * kPieceBytes, k == kStates ? kDelta : kAttention, 0, 0);
         auto& plan = *reinterpret_cast<Plan*>(p + size_t(c) * size * kPieceBytes);
-        plan.keys = keys, plan.first = -plot.position, plan.shared = static_cast<int16_t>(plot.shared), plan.histories = static_cast<int16_t>(plot.histories);
+        plan.keys = keys, plan.first = -plot.position - away, plan.shared = static_cast<int16_t>(plot.shared - away / 8), plan.histories = static_cast<int16_t>(plot.histories);
         plan.last = ((2u << (plot.common - 1) % 8) - 1) * 0x01010101u, std::memcpy(plan.start, plot.start, sizeof plan.start), _mm_clflushopt(&plan);
       }
       if (k == kStates) {

@@ -15,8 +15,9 @@ CHARTS = [({"": ("1,024-token prompt", "Decode (tokens/s)", "Prefill (tokens/s)"
             ("Qwen3.5-4B", [("HIJU", 47, 2590), ("Artlite", 35, 2280), ("FastFlowLM", 21, 1970)])]),
           ({"": ("Screenshot", "12 questions (seconds, lower is better)", "3 or 4 bounding boxes (seconds, lower is better)"),
             "-ja": ("スクリーンショット", "12 問の回答（秒、短いほど高速）", "バウンディングボックス 3〜4 個（秒、短いほど高速）")},
-           [("H2O-Lightning-4B", [("HIJU", 0.85, 3.99), ("Ryzen AI Software", 4.96, 16.9)])])]
-WIDTH, NAMES, PANELS, LONGEST = 880, 124, (246, 568), 240  # the columns, and the length of the longest bar
+           [("H2O-Lightning-4B", [("HIJU", 0.85, 3.99), ("Ryzen AI Software", 4.96, 16.9)]),
+            ("pplx-decider-flash-v1.2", [("HIJU", 0.87, None), ("Ryzen AI Software", 3.12, None)])])]  # None: the model has no such questions
+WIDTH, NAMES, PANELS, LONGEST = 880, 150, (272, 584), 228  # the columns, and the length of the longest bar
 BAR, ROW, GROUP = 14, 20, 14
 
 
@@ -30,13 +31,16 @@ def chart(language, c):
         for x, head in zip((0, *PANELS), heads[language]):
             text(x, y, head, x > 0, "t" if x else "q")
         y += 12
-        top, most = y, [max(row[i] for _, rows in models for row in rows) for i in (1, 2)]
+        top, most = y, [max(row[i] or 0 for _, rows in models for row in rows) for i in (1, 2)]
         for model, rows in models:
             text(0, y + 11, model, True)
             for name, *values in rows:
                 ours = name.startswith("HIJU")
                 text(NAMES, y + 11, name, ours, "t" if ours else "q")
                 for x, value, full in zip(PANELS, values, most):
+                    if value is None:
+                        text(x + 7, y + 11, "–", kind="q")
+                        continue
                     length = LONGEST * value / full
                     out.append(f'<path d="M{x} {y}h{length - 4:.1f}q4 0 4 4v{BAR - 8}q0 4 -4 4h{4 - length:.1f}z" fill="{c["hiju" if ours else "other"]}"/>')
                     text(x + length + 7, y + 11, f"{value:,}")

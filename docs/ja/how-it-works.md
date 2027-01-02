@@ -2,7 +2,7 @@
 
 [使い方](README.md) · [ベンチマーク](benchmarks.md) · [English](../how-it-works.md)
 
-このページでは LFM3-1.7B での動作を説明する。ほかのモデルでの違いは「[Qwen3-1.7B](#qwen3-17b)」「[Qwen3.5-4B](#qwen35-4b)」「[H2O-Lightning-4B](#h2o-lightning-4b)」に示す。
+このページでは LFM3-1.7B での動作を説明する。ほかのモデルでの違いは「[Qwen3-1.7B](#qwen3-17b)」「[Qwen3.5-4B](#qwen35-4b)」「[H2O-Lightning-4B](#h2o-lightning-4b)」「[pplx-decider-flash-v1.2](#pplx-decider-flash-v12)」に示す。
 
 ## 処理の分担
 
@@ -40,9 +40,11 @@ decode では、連続する 2 トークンの順伝播を 1 回の NPU の実�
 | [`engine/lfm3.py`](../../engine/lfm3.py) | Python バインディング |
 | [`npu/qwen35/`](../../npu/qwen35)、[`npu/qwen35_shape.py`](../../npu/qwen35_shape.py) | Qwen3.5-4B 用の AIE2P カーネル、データ転送、命令列 |
 | [`engine/qwen35.cpp`](../../engine/qwen35.cpp)、[`engine/qwen35_prefill.h`](../../engine/qwen35_prefill.h)、[`engine/qwen35_weights.h`](../../engine/qwen35_weights.h)、[`engine/qwen35.py`](../../engine/qwen35.py) | Qwen3.5-4B 用のホスト側の処理と Python バインディング |
-| [`npu/vision/`](../../npu/vision)、[`engine/vision.cpp`](../../engine/vision.cpp)、[`engine/vision.py`](../../engine/vision.py) | H2O-Lightning-4B のビジョンエンコーダ用の NPU プログラム、ホスト側の処理、Python バインディング |
-| [`engine/h2o.py`](../../engine/h2o.py)、[`engine/boxes.py`](../../engine/boxes.py)、[`serve.py`](../../serve.py) | H2O-Lightning-4B 用の、複数の質問をまとめる prefill、バウンディングボックス、HTTP サーバー |
-| [`convert.py`](../../convert.py)、[`engine/vision_weights.py`](../../engine/vision_weights.py) | H2O-Lightning-4B の量子化 |
+| [`npu/vision/`](../../npu/vision)、[`engine/vision.cpp`](../../engine/vision.cpp)、[`engine/vision.py`](../../engine/vision.py) | 判定モデルのビジョンエンコーダ用の NPU プログラム、ホスト側の処理、Python バインディング |
+| [`engine/h2o.py`](../../engine/h2o.py)、[`engine/boxes.py`](../../engine/boxes.py) | H2O-Lightning-4B 用の、複数の質問をまとめる prefill とバウンディングボックス |
+| [`engine/pplx.py`](../../engine/pplx.py) | pplx-decider-flash-v1.2 のプロンプトと回答 |
+| [`serve.py`](../../serve.py) | 判定モデル用の HTTP サーバー |
+| [`convert.py`](../../convert.py)、[`engine/vision_weights.py`](../../engine/vision_weights.py) | 判定モデルの量子化 |
 
 ## Decode
 
@@ -149,7 +151,7 @@ HIJU はプロンプトを読み込み、最初の出力トークンを選ぶた
 | `vocab_size` | 128 の倍数、161,280 以下 | 128 の倍数、184,320 以下 |
 | スライディングウィンドウ、畳み込みの長さ | 256、7 | – |
 
-ドラフトモデルには、LFM3-1.7B と同じ寸法が必要。3 つ目のアーキテクチャ `qwen35` は、Qwen3.5-4B の寸法だけを受け付ける。[`configs/h2o.toml`](../../configs/h2o.toml) は、これを H2O-Lightning-4B の言語モデルに使い、ビジョンエンコーダの画像サイズを `[vision]` に列挙する。
+ドラフトモデルには、LFM3-1.7B と同じ寸法が必要。3 つ目のアーキテクチャ `qwen35` は、Qwen3.5-4B の寸法だけを受け付ける。[`configs/h2o.toml`](../../configs/h2o.toml) と [`configs/pplx.toml`](../../configs/pplx.toml) は、これを H2O-Lightning-4B と pplx-decider-flash-v1.2 の言語モデルに使い、ビジョンエンコーダの画像サイズを `[vision]` に列挙する。`two_way = true` を指定すると、[two-way Attention](#two-way-attention) になる。
 
 [`configs/qwen3-0.6b.toml`](../../configs/qwen3-0.6b.toml) は Qwen3-0.6B の設定。リリースにはビルド済みのファイルを含まない。重みは `download.py qwen3-0.6b` で取得し、カーネルと `engine.dll` は `build.py qwen3-0.6b` でビルドする。
 
@@ -257,6 +259,20 @@ shim は、`{"bbox_2d": [120, 48, 310, 96]}` のような JSON（座標は 0〜1
 
 `convert.py` は、llama.cpp と、512 トークン × 80 個の文章から求めた importance matrix を使って、言語モデルを Q4_0 に量子化する。Gated DeltaNet の出力の射影は Q5_K、係数 α と β を求める小さな射影は Q8_0 とする。
 
+## pplx-decider-flash-v1.2
+
+[pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) も、Qwen3.5-4B をもとにしたモデル。質問に対して、回答の候補ごとの確率を返す。[ビジョンエンコーダのプログラム](#ビジョンエンコーダ)と[量子化](#量子化)は H2O-Lightning-4B と同じで、言語モデルには [Qwen3.5-4B の prefill](#prefill-1) を使う。
+
+1 つのリクエストの質問は 1 つのプロンプトに並べ、それぞれの後にマーカーのトークンを置く。質問ごとの logits は、マーカーの位置の最後の残差から求める。CPU が、これにモデルの出力層（255 × 2,560 の行列、1 行が 1 つの選択肢）を掛ける。文章は生成しないため、decode のプログラムと MTP の層は読み込まない。
+
+### Two-way Attention
+
+Attention の 8 層では、各トークンが、後ろのトークンも含めたリクエスト全体を参照する。Gated DeltaNet の 24 層は、前から順に処理する。
+
+- カーネルは Qwen3.5-4B と同じ。カーネルは query と key の位置を比べ、query より後ろの key を除外する。CPU が、NPU に渡す記述の中で key の位置から 8,192 を引くため、すべての key が query より前にあるものとして扱われる。
+- Attention の層には、リクエスト全体の key と value が必要になる。そのため、256 トークンの処理単位（最大 16 個）を 1 段階ずつそろえて進め、最後の単位の key と value ができてから Attention を始める。
+- どのトークンの計算結果も、リクエスト全体によって決まる。このため、`state` と画像が同じリクエストの間でも、共有プレフィックスは使えない。再利用するのはビジョンエンコーダの出力だけで、直近の画像 4 枚分を保持する。
+
 ## コンテキストの再利用
 
 `Engine.read()` は、引数とコンテキスト内のトークンを比較し、共通のプレフィックスに続くトークンだけを処理する。途中から内容が異なる場合は、直前の `read()` の末尾の状態に戻る。
@@ -294,7 +310,7 @@ decode の Attention と、その出力の射影は、実行ごとに 1 層を�
 
 誤差が上限を超えるか、NPU の実行が失敗した場合、`Engine` は NPU を開き直し、コンテキストのトークンを処理し直してから、同じ呼び出しを最大 2 回繰り返す。復帰した回数は `Engine.recovered` に入る。
 
-decode で 1 組のコアの重みをずらす試験では、32 通りすべてを最初の順伝播で検出した。復帰後に生成した 24 トークンは、すべての場合で、エラーがない場合と一致した。NPU が読むメモリ上の key と value を上書きする試験では、全層を上書きした場合は最初の実行で検出した。1 層だけの場合に検出までにかかった実行の回数は、LFM3-1.7B の 3 通りで 3〜9 回、Qwen3-1.7B の 2 通りで 28 回と 38 回だった。復帰にかかる時間は 2.3 秒、NPU のタイムアウトの場合は 14 秒だった。検証による prefill の時間の増加は、512 トークンで 6%、128、1,024、3,500 トークンで 2% 以内だった。decode では、短い畳み込みの射影とフィードフォワードを検証しない。Qwen3.5-4B では、Gated DeltaNet の行列積と状態、Attention、フィードフォワードを直接には検証しない。復帰には約 5 秒かかる。H2O-Lightning-4B の言語モデルも同じ。ビジョンエンコーダの計算結果は検証せず、実行が失敗した場合だけ復帰の処理を行う。64 トークン以下の prefill で検証する射影は、NPU の各実行の最後の行列積であり、同じ実行のほかの行列積は検証しない。64 トークンを超える prefill では、1 組だけに起き、最後の 128 トークンより前にだけ影響するエラーを検出できないことがある。
+decode で 1 組のコアの重みをずらす試験では、32 通りすべてを最初の順伝播で検出した。復帰後に生成した 24 トークンは、すべての場合で、エラーがない場合と一致した。NPU が読むメモリ上の key と value を上書きする試験では、全層を上書きした場合は最初の実行で検出した。1 層だけの場合に検出までにかかった実行の回数は、LFM3-1.7B の 3 通りで 3〜9 回、Qwen3-1.7B の 2 通りで 28 回と 38 回だった。復帰にかかる時間は 2.3 秒、NPU のタイムアウトの場合は 14 秒だった。検証による prefill の時間の増加は、512 トークンで 6%、128、1,024、3,500 トークンで 2% 以内だった。decode では、短い畳み込みの射影とフィードフォワードを検証しない。Qwen3.5-4B では、Gated DeltaNet の行列積と状態、Attention、フィードフォワードを直接には検証しない。復帰には約 5 秒かかる。H2O-Lightning-4B と pplx-decider-flash-v1.2 の言語モデルも同じ。ビジョンエンコーダの計算結果は検証せず、実行が失敗した場合だけ復帰の処理を行う。64 トークン以下の prefill で検証する射影は、NPU の各実行の最後の行列積であり、同じ実行のほかの行列積は検証しない。64 トークンを超える prefill では、1 組だけに起き、最後の 128 トークンより前にだけ影響するエラーを検出できないことがある。
 
 ## 数値表現
 

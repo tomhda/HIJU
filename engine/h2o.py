@@ -234,6 +234,17 @@ class Language(Session):
         yield job
         return job.out
 
+    def whole(self, prompt, pictures, wanted):
+        """For attention in two directions: reads a prompt as a whole. Returns the normalized residuals of the tokens at `wanted`, [place][DIM]"""
+        def plan():
+            job = Job(self.SLOTS[0], [np.asarray(prompt, np.int32)], len(prompt), pictures, self.pad, 0, wanted, False)
+            yield job
+            return job.out
+        out, = self.together(plan)
+        if not np.isfinite(out).all():
+            raise RuntimeError("the residuals are not finite")
+        return out
+
     def writing(self, prompt, pictures, form, most=32, opening=(), follow=None):
         """The reply to a prompt that `form` allows (see boxes.py), always with the best token: [(token, tokens that were allowed, their log-probabilities)].
         opening: tokens that the reply most likely starts with. They are read with the prompt.

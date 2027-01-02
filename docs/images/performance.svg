@@ -1,73 +1,82 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="316" viewBox="0 0 880 316" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="370" viewBox="0 0 880 370" role="img">
 <title>Speed of HIJU and other software on a Ryzen AI 7 PRO 350</title>
 <style>text{font:12px -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans","Hiragino Sans","Yu Gothic UI","Noto Sans CJK JP",Helvetica,Arial,sans-serif}.t{fill:#1f2328}.q{fill:#59636e}.b{font-weight:600}</style>
 <text x="0.0" y="14" class="q">1,024-token prompt</text>
-<text x="246.0" y="14" class="t b">Decode (tokens/s)</text>
-<text x="568.0" y="14" class="t b">Prefill (tokens/s)</text>
+<text x="272.0" y="14" class="t b">Decode (tokens/s)</text>
+<text x="584.0" y="14" class="t b">Prefill (tokens/s)</text>
 <text x="0.0" y="37" class="t b">LFM3-1.7B</text>
-<text x="124.0" y="37" class="t b">HIJU</text>
-<path d="M246 26h178.4q4 0 4 4v6q0 4 -4 4h-178.4z" fill="#257de0"/>
-<text x="435.4" y="37" class="t">95</text>
-<path d="M568 26h219.7q4 0 4 4v6q0 4 -4 4h-219.7z" fill="#257de0"/>
-<text x="798.7" y="37" class="t">7,270</text>
-<text x="124.0" y="57" class="t b">HIJU + DFlash2</text>
-<path d="M246 46h236.0q4 0 4 4v6q0 4 -4 4h-236.0z" fill="#257de0"/>
-<text x="493.0" y="57" class="t">125</text>
-<path d="M568 46h181.2q4 0 4 4v6q0 4 -4 4h-181.2z" fill="#257de0"/>
-<text x="760.2" y="57" class="t">6,020</text>
-<text x="124.0" y="77" class="q">Artlite</text>
-<path d="M246 66h136.2q4 0 4 4v6q0 4 -4 4h-136.2z" fill="#929ba5"/>
-<text x="393.2" y="77" class="t">73</text>
-<path d="M568 66h224.0q4 0 4 4v6q0 4 -4 4h-224.0z" fill="#929ba5"/>
-<text x="803.0" y="77" class="t">7,410</text>
-<text x="124.0" y="97" class="q">FastFlowLM</text>
-<path d="M246 86h80.5q4 0 4 4v6q0 4 -4 4h-80.5z" fill="#929ba5"/>
-<text x="337.5" y="97" class="t">44</text>
-<path d="M568 86h236.0q4 0 4 4v6q0 4 -4 4h-236.0z" fill="#929ba5"/>
-<text x="815.0" y="97" class="t">7,800</text>
+<text x="150.0" y="37" class="t b">HIJU</text>
+<path d="M272 26h169.3q4 0 4 4v6q0 4 -4 4h-169.3z" fill="#257de0"/>
+<text x="452.3" y="37" class="t">95</text>
+<path d="M584 26h208.5q4 0 4 4v6q0 4 -4 4h-208.5z" fill="#257de0"/>
+<text x="803.5" y="37" class="t">7,270</text>
+<text x="150.0" y="57" class="t b">HIJU + DFlash2</text>
+<path d="M272 46h224.0q4 0 4 4v6q0 4 -4 4h-224.0z" fill="#257de0"/>
+<text x="507.0" y="57" class="t">125</text>
+<path d="M584 46h172.0q4 0 4 4v6q0 4 -4 4h-172.0z" fill="#257de0"/>
+<text x="767.0" y="57" class="t">6,020</text>
+<text x="150.0" y="77" class="q">Artlite</text>
+<path d="M272 66h129.2q4 0 4 4v6q0 4 -4 4h-129.2z" fill="#929ba5"/>
+<text x="412.2" y="77" class="t">73</text>
+<path d="M584 66h212.6q4 0 4 4v6q0 4 -4 4h-212.6z" fill="#929ba5"/>
+<text x="807.6" y="77" class="t">7,410</text>
+<text x="150.0" y="97" class="q">FastFlowLM</text>
+<path d="M272 86h76.3q4 0 4 4v6q0 4 -4 4h-76.3z" fill="#929ba5"/>
+<text x="359.3" y="97" class="t">44</text>
+<path d="M584 86h224.0q4 0 4 4v6q0 4 -4 4h-224.0z" fill="#929ba5"/>
+<text x="819.0" y="97" class="t">7,800</text>
 <text x="0.0" y="131" class="t b">Qwen3-1.7B</text>
-<text x="124.0" y="131" class="t b">HIJU</text>
-<path d="M246 120h128.5q4 0 4 4v6q0 4 -4 4h-128.5z" fill="#257de0"/>
-<text x="385.5" y="131" class="t">69</text>
-<path d="M568 120h161.8q4 0 4 4v6q0 4 -4 4h-161.8z" fill="#257de0"/>
-<text x="740.8" y="131" class="t">5,390</text>
-<text x="124.0" y="151" class="q">FastFlowLM</text>
-<path d="M246 140h76.6q4 0 4 4v6q0 4 -4 4h-76.6z" fill="#929ba5"/>
-<text x="333.6" y="151" class="t">42</text>
-<path d="M568 140h22.6q4 0 4 4v6q0 4 -4 4h-22.6z" fill="#929ba5"/>
-<text x="601.6" y="151" class="t">866</text>
+<text x="150.0" y="131" class="t b">HIJU</text>
+<path d="M272 120h121.9q4 0 4 4v6q0 4 -4 4h-121.9z" fill="#257de0"/>
+<text x="404.9" y="131" class="t">69</text>
+<path d="M584 120h153.6q4 0 4 4v6q0 4 -4 4h-153.6z" fill="#257de0"/>
+<text x="748.6" y="131" class="t">5,390</text>
+<text x="150.0" y="151" class="q">FastFlowLM</text>
+<path d="M272 140h72.6q4 0 4 4v6q0 4 -4 4h-72.6z" fill="#929ba5"/>
+<text x="355.6" y="151" class="t">42</text>
+<path d="M584 140h21.3q4 0 4 4v6q0 4 -4 4h-21.3z" fill="#929ba5"/>
+<text x="616.3" y="151" class="t">866</text>
 <text x="0.0" y="185" class="t b">Qwen3.5-4B</text>
-<text x="124.0" y="185" class="t b">HIJU</text>
-<path d="M246 174h86.2q4 0 4 4v6q0 4 -4 4h-86.2z" fill="#257de0"/>
-<text x="343.2" y="185" class="t">47</text>
-<path d="M568 174h75.7q4 0 4 4v6q0 4 -4 4h-75.7z" fill="#257de0"/>
-<text x="654.7" y="185" class="t">2,590</text>
-<text x="124.0" y="205" class="q">Artlite</text>
-<path d="M246 194h63.2q4 0 4 4v6q0 4 -4 4h-63.2z" fill="#929ba5"/>
-<text x="320.2" y="205" class="t">35</text>
-<path d="M568 194h66.2q4 0 4 4v6q0 4 -4 4h-66.2z" fill="#929ba5"/>
-<text x="645.2" y="205" class="t">2,280</text>
-<text x="124.0" y="225" class="q">FastFlowLM</text>
-<path d="M246 214h36.3q4 0 4 4v6q0 4 -4 4h-36.3z" fill="#929ba5"/>
-<text x="293.3" y="225" class="t">21</text>
-<path d="M568 214h56.6q4 0 4 4v6q0 4 -4 4h-56.6z" fill="#929ba5"/>
-<text x="635.6" y="225" class="t">1,970</text>
-<path d="M245.5 23V231" stroke="#d1d9e0"/>
-<path d="M567.5 23V231" stroke="#d1d9e0"/>
+<text x="150.0" y="185" class="t b">HIJU</text>
+<path d="M272 174h81.7q4 0 4 4v6q0 4 -4 4h-81.7z" fill="#257de0"/>
+<text x="364.7" y="185" class="t">47</text>
+<path d="M584 174h71.7q4 0 4 4v6q0 4 -4 4h-71.7z" fill="#257de0"/>
+<text x="666.7" y="185" class="t">2,590</text>
+<text x="150.0" y="205" class="q">Artlite</text>
+<path d="M272 194h59.8q4 0 4 4v6q0 4 -4 4h-59.8z" fill="#929ba5"/>
+<text x="342.8" y="205" class="t">35</text>
+<path d="M584 194h62.6q4 0 4 4v6q0 4 -4 4h-62.6z" fill="#929ba5"/>
+<text x="657.6" y="205" class="t">2,280</text>
+<text x="150.0" y="225" class="q">FastFlowLM</text>
+<path d="M272 214h34.3q4 0 4 4v6q0 4 -4 4h-34.3z" fill="#929ba5"/>
+<text x="317.3" y="225" class="t">21</text>
+<path d="M584 214h53.6q4 0 4 4v6q0 4 -4 4h-53.6z" fill="#929ba5"/>
+<text x="648.6" y="225" class="t">1,970</text>
+<path d="M271.5 23V231" stroke="#d1d9e0"/>
+<path d="M583.5 23V231" stroke="#d1d9e0"/>
 <text x="0.0" y="264" class="q">Screenshot</text>
-<text x="246.0" y="264" class="t b">12 questions (seconds, lower is better)</text>
-<text x="568.0" y="264" class="t b">3 or 4 bounding boxes (seconds, lower is better)</text>
+<text x="272.0" y="264" class="t b">12 questions (seconds, lower is better)</text>
+<text x="584.0" y="264" class="t b">3 or 4 bounding boxes (seconds, lower is better)</text>
 <text x="0.0" y="287" class="t b">H2O-Lightning-4B</text>
-<text x="124.0" y="287" class="t b">HIJU</text>
-<path d="M246 276h37.1q4 0 4 4v6q0 4 -4 4h-37.1z" fill="#257de0"/>
-<text x="294.1" y="287" class="t">0.85</text>
-<path d="M568 276h52.7q4 0 4 4v6q0 4 -4 4h-52.7z" fill="#257de0"/>
-<text x="631.7" y="287" class="t">3.99</text>
-<text x="124.0" y="307" class="q">Ryzen AI Software</text>
-<path d="M246 296h236.0q4 0 4 4v6q0 4 -4 4h-236.0z" fill="#929ba5"/>
-<text x="493.0" y="307" class="t">4.96</text>
-<path d="M568 296h236.0q4 0 4 4v6q0 4 -4 4h-236.0z" fill="#929ba5"/>
-<text x="815.0" y="307" class="t">16.9</text>
-<path d="M245.5 273V313" stroke="#d1d9e0"/>
-<path d="M567.5 273V313" stroke="#d1d9e0"/>
+<text x="150.0" y="287" class="t b">HIJU</text>
+<path d="M272 276h35.1q4 0 4 4v6q0 4 -4 4h-35.1z" fill="#257de0"/>
+<text x="318.1" y="287" class="t">0.85</text>
+<path d="M584 276h49.8q4 0 4 4v6q0 4 -4 4h-49.8z" fill="#257de0"/>
+<text x="644.8" y="287" class="t">3.99</text>
+<text x="150.0" y="307" class="q">Ryzen AI Software</text>
+<path d="M272 296h224.0q4 0 4 4v6q0 4 -4 4h-224.0z" fill="#929ba5"/>
+<text x="507.0" y="307" class="t">4.96</text>
+<path d="M584 296h224.0q4 0 4 4v6q0 4 -4 4h-224.0z" fill="#929ba5"/>
+<text x="819.0" y="307" class="t">16.9</text>
+<text x="0.0" y="341" class="t b">pplx-decider-flash-v1.2</text>
+<text x="150.0" y="341" class="t b">HIJU</text>
+<path d="M272 330h36.0q4 0 4 4v6q0 4 -4 4h-36.0z" fill="#257de0"/>
+<text x="319.0" y="341" class="t">0.87</text>
+<text x="591.0" y="341" class="q">–</text>
+<text x="150.0" y="361" class="q">Ryzen AI Software</text>
+<path d="M272 350h139.4q4 0 4 4v6q0 4 -4 4h-139.4z" fill="#929ba5"/>
+<text x="422.4" y="361" class="t">3.12</text>
+<text x="591.0" y="361" class="q">–</text>
+<path d="M271.5 273V367" stroke="#d1d9e0"/>
+<path d="M583.5 273V367" stroke="#d1d9e0"/>
 </svg>

@@ -38,11 +38,11 @@ class Model:
     def __init__(self, folder):
         self.folder, self.tensors = Path(folder), {}
         files = json.loads((self.folder / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
-        for file in sorted({f for name, f in files.items() if ".visual." in name}):
+        for file in sorted({f for name, f in files.items() if "visual." in name}):
             with safe_open(self.folder / file, "pt") as f:
                 for name in f.keys():
-                    if ".visual." in name:
-                        self.tensors[name.split(".visual.")[1]] = f.get_tensor(name).float()
+                    if "visual." in name:
+                        self.tensors[name.split("visual.")[1]] = f.get_tensor(name).float()
 
     def layer(self, i):
         w, out = lambda name: self.tensors[f"blocks.{i}.{name}"], {}
@@ -314,15 +314,16 @@ def round_all(w, moments, rows):
     return out
 
 
-def make(folder, pictures, out, first=None, say=print):
-    """folder: the model. pictures: [height][width][3] bytes of typical pictures, all of the same size. first: the one for find_order(), or pictures[0]. out: the file"""
+def make(folder, pictures, out, build, first=None, say=print):
+    """folder: the model. pictures: [height][width][3] bytes of typical pictures, all of the same size. first: the one for find_order(), or pictures[0]. out: the file.
+    build: the folder with the kernels"""
     out = Path(out)
     model, draft = Model(folder), out.with_suffix(".draft")
     first = pictures[0] if first is None else first
 
     def probe(layers, ends, positions, use):
         save(draft, layers, ends, positions)
-        tower = Probe(draft)
+        tower = Probe(draft, build)
         try:
             return use(tower)
         finally:

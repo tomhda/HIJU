@@ -211,6 +211,36 @@ The vision encoder took these times for an image, including the work of the CPU:
 
 `serve.py` reduced the free physical memory by 9.5 GB.
 
+### pplx-decider-flash-v1.2
+
+The NPU was in Default mode. The comparison is our [port of the model](https://github.com/tomhda/pplx-decider-flash-v1.2-ryzen-ai-npu) that uses Ryzen AI Software 1.9.0, with its fast prefill option.
+
+**Response time**
+
+| Request | HIJU | Ryzen AI Software |
+|---|---:|---:|
+| 12 questions about a 1280×800 screenshot | **0.87 s** | 3.12 s |
+| 12 questions about a 1920×1080 screenshot | **1.26 s** | 5.46 s |
+
+Each value is the median time of `decide()` for screenshots of 11 public web pages. It includes the vision encoder. The requests have 1,545 tokens with a 1280×800 and 2,135 with a 1920×1080 screenshot.
+
+Of the 0.87 s, the vision encoder took 0.17 s and the language model 0.69 s. For the larger screenshots, it was 0.34 s and 0.90 s.
+
+**Response time of HIJU with one question per request**
+
+The [model card](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2#when-to-group-questions) recommends this by default. The vision encoder runs only for the first request about an image.
+
+| Requests | One request, median (s) | 12 requests about a screenshot, median (s) |
+|---|---:|---:|
+| Text only, about 105 tokens | 0.16 | – |
+| Web pages, 1280×800 | 0.50 | 6.23 |
+| Web pages, 1920×1080 | 0.70 | 8.90 |
+| Office and IT tools | 0.50 | 6.35 |
+
+With all 12 questions in one request, the median for the screenshots of office and IT tools was 0.93 s.
+
+`serve.py pplx` reduced the free physical memory by 5.9 GB.
+
 ## Accuracy
 
 To check a model on your PC:
@@ -302,6 +332,30 @@ The next table compares the output of the vision encoder with a float32 computat
 | 1536×736 | 4.8% | 15.3% |
 | 1568×736 | 5.4% | 22.8% |
 | 1696×960 | 7.9% | 27.4% |
+
+### pplx-decider-flash-v1.2
+
+The test set has the same screenshots and 1,105 questions as that of [H2O-Lightning-4B](#h2o-lightning-4b-1). BF16 is the official model in PyTorch on the CPU. The port is [pplx-decider-flash-v1.2-ryzen-ai-npu](https://github.com/tomhda/pplx-decider-flash-v1.2-ryzen-ai-npu) with Ryzen AI Software 1.9.0.
+
+With the 12 questions about a screenshot in one request:
+
+| Correct answers | HIJU | Port | BF16 |
+|---|---:|---:|---:|
+| Web pages, 1280×800 | 126 / 126 | 124 / 126 | 126 / 126 |
+| Web pages, 1920×1080 | 126 / 126 | 126 / 126 | 126 / 126 |
+| Office and IT tools | 820 / 853 | 808 / 853 | 822 / 853 |
+| All | 1,072 / 1,105 | 1,058 / 1,105 | 1,074 / 1,105 |
+
+HIJU gave the same answer as BF16 to 1,181 of the 1,200 questions. In half of the questions, no probability differed by more than 0.006.
+
+With one question per request:
+
+| Correct answers | HIJU | Port |
+|---|---:|---:|
+| Web pages, 1280×800 | 124 / 126 | 125 / 126 |
+| Web pages, 1920×1080 | 125 / 126 | 123 / 126 |
+| Office and IT tools | 834 / 853 | 828 / 853 |
+| All | 1,083 / 1,105 | 1,076 / 1,105 |
 
 ### Benchmarks with LFM3-1.7B
 

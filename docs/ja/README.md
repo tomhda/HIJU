@@ -1,6 +1,9 @@
 # HIJU
 
-HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。現在は[LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)、[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)、[Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)に対応し、GGUF形式（Q4_0）のモデルを直接読み込めます。文章や画像についての質問に答える判定モデル[H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b)も、ビジョンエンコーダを含めて動作します。
+HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言語モデル推論エンジンです。GGUF形式（Q4_0）のモデルを直接読み込みます。対応モデルは次のとおりです。
+
+- 言語モデル: [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF)、[Qwen3-1.7B](https://huggingface.co/unsloth/Qwen3-1.7B-GGUF)、[Qwen3.5-4B](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)
+- 判定モデル: [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b)、[pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2)
 
 [English](../../README.md) · [ベンチマーク](benchmarks.md) · [仕組み](how-it-works.md)
 
@@ -8,14 +11,14 @@ HIJU（飛鷲）は、AMD Ryzen AI NPU（XDNA 2）向けに独自開発した言
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../images/performance-ja-dark.svg">
-  <img alt="LFM3-1.7B、Qwen3-1.7B、Qwen3.5-4B での HIJU、Artlite、FastFlowLM の生成速度と prefill の速度、H2O-Lightning-4B の応答時間。数値は benchmarks.md に掲載。" src="../images/performance-ja.svg">
+  <img alt="LFM3-1.7B、Qwen3-1.7B、Qwen3.5-4B での HIJU、Artlite、FastFlowLM の生成速度と prefill の速度、H2O-Lightning-4B と pplx-decider-flash-v1.2 の応答時間。数値は benchmarks.md に掲載。" src="../images/performance-ja.svg">
 </picture>
 
-Ryzen AI 7 PRO 350 で測定した。NPU の電源モードは Performance で、H2O-Lightning-4B だけ Default。生成速度は、入力を 200 トークンに要約したときの値。Qwen3.5-4B では、HIJU はモデルに付属する MTP（multi-token prediction）の層で投機的デコードを行う。比較対象は、FastFlowLM 1.0.18、[Artlite](https://github.com/artlite-project/artlite)（LFM3-1.7B は 7fdc7cc、Qwen3.5-4B は 0cb971a）、H2O-Lightning-4B では Ryzen AI Software 1.9.0 を使う自作の[移植版](https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu)。
+Ryzen AI 7 PRO 350 で測定した。NPU の電源モードは、言語モデルでは Performance、判定モデルでは Default。生成速度は、入力を 200 トークンに要約したときの値。Qwen3.5-4B では、HIJU はモデルに付属する MTP（multi-token prediction）の層で投機的デコードを行う。比較対象は、FastFlowLM 1.0.18、[Artlite](https://github.com/artlite-project/artlite)（LFM3-1.7B は 7fdc7cc、Qwen3.5-4B は 0cb971a）、判定モデルでは Ryzen AI Software 1.9.0 を使う自作の移植版（[H2O-Lightning-4B](https://github.com/tomhda/h2o-lightning-4b-ryzen-ai-npu)、[pplx-decider-flash-v1.2](https://github.com/tomhda/pplx-decider-flash-v1.2-ryzen-ai-npu)）。pplx-decider-flash-v1.2 には、バウンディングボックスの質問がない。
 
 入力と同じ文字列を含む回答は、さらに速く生成する。LFM3-1.7B で 416 トークンの文章の誤字を修正したときの生成速度は 536 トークン/秒、DFlash2 の使用時は 638 トークン/秒だった。
 
-精度は、量子化していない元のモデル（BF16）に近い。LFM3-1.7B の JMMLU の正答数は 1,508 問中 559（元のモデルは 537）、H2O-Lightning-4B のスクリーンショットについての質問の正解数は 1,105 問中 1,083（元のモデルは 1,086）。
+精度は、量子化していない元のモデル（BF16）に近い。LFM3-1.7B の JMMLU の正答数は 1,508 問中 559（元のモデルは 537）。スクリーンショットについての質問 1,105 問の正解数は、H2O-Lightning-4B が 1,083（元のモデルは 1,086）、pplx-decider-flash-v1.2 が 1,072（元のモデルは 1,074）。
 
 ほかの入力長やタスクでの結果、CPU 負荷、測定条件は[ベンチマーク](benchmarks.md)に示す。
 
@@ -44,6 +47,7 @@ py -3.12 -m venv .venv
 | Qwen3-1.7B | `download.py qwen3` | 1.1 GB | 5.5 GB |
 | Qwen3.5-4B | `download.py qwen3.5` | 3.0 GB | 8.0 GB |
 | H2O-Lightning-4B | [重みの変換](h2o-lightning-4b.md) | 9.3 GB | 9.5 GB |
+| pplx-decider-flash-v1.2 | [重みの変換](pplx-decider-flash-v1.2.md) | 9.1 GB | 5.9 GB |
 
 空きメモリは、コンテキスト長が既定の 4,096 トークンの場合の値。
 
@@ -93,9 +97,9 @@ engine.close()
 
 Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とする。Qwen3.5-4B では `qwen35` から `Engine` を読み込む。`engine.follow(token, engine.guesses(token))` は、1 トークンを追加して次のトークンの予測を検証し、続く 1〜2 トークンを返す。モデルごとの寸法、特別なトークン、チャットテンプレートは [`configs/`](../../configs) にある。
 
-### 画像への質問
+### 文章や画像への質問
 
-`serve.py` は H2O-Lightning-4B を NPU で動かし、モデルに付属する公式の API サーバーから呼び出される。手順は「[H2O-Lightning-4B](h2o-lightning-4b.md)」に示す。
+`serve.py` は、判定モデルを動かす HTTP サーバー。使い方は「[H2O-Lightning-4B](h2o-lightning-4b.md)」と「[pplx-decider-flash-v1.2](pplx-decider-flash-v1.2.md)」に示す。
 
 ## ソースからのビルド
 
@@ -106,8 +110,8 @@ Qwen3-1.7B では `Engine("local/qwen3/model.gguf", build="build/qwen3")` とす
 .venv\Scripts\python build.py
 ```
 
-`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に作る。`build.py qwen3.5` と `build.py h2o` も同様。引数は [`configs/`](../../configs) のファイル名で、設定の内容は[モデルの構成](how-it-works.md#モデルの構成)に示す。
+`requirements-build.txt` は、NPU 用のコンパイラである [mlir-aie](https://github.com/Xilinx/mlir-aie) 1.5.0 と [Peano](https://github.com/Xilinx/llvm-aie) をインストールする（ダウンロード 634 MB、インストール後 1.8 GB）。`build.py` は [XRT](https://github.com/Xilinx/XRT) の SDK（71 MB）を取得し、約 50 秒で `build/` のファイルを置き換える。`build.py qwen3` は Qwen3-1.7B 用のファイルを `build/qwen3/` に作る。`build.py qwen3.5`、`build.py h2o`、`build.py pplx` も同様。引数は [`configs/`](../../configs) のファイル名で、設定の内容は[モデルの構成](how-it-works.md#モデルの構成)に示す。
 
 ## ライセンス
 
-コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)、Unsloth が配布する [GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)、ggml-org が配布する [MTP の層の GGUF](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF)、Qwen3.5-4B をもとに H2O.ai が開発した [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) も同じ。
+コードは [MIT License](../../LICENSE)。ビルド済みファイルに含まれる第三者のコードは [NOTICE](../../NOTICE) に示す。LFM3-1.7B の重み、ドラフトモデル、トークナイザーは、Liquid AI が [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) で配布している。[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) と、Unsloth が配布する GGUF のライセンスは Apache License 2.0。[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B)、Unsloth が配布する [GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)、ggml-org が配布する [MTP の層の GGUF](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF)も同じ。Qwen3.5-4B をもとにした 2 つのモデル、H2O.ai の [H2O-Lightning-4B](https://huggingface.co/h2oai/h2o-lightning-4b) と Perplexity の [pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) も、Apache License 2.0 で配布されている。

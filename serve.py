@@ -1,8 +1,13 @@
-"""python serve.py [--port N] [--log FILE]: H2O-Lightning-4B on the NPU for its shim, h2o_lightning_shim.py: the routes of vLLM that the shim uses, on 127.0.0.1.
+"""python serve.py [MODEL] [--port N] [--log FILE]: answers questions about text and pictures on the NPU, on 127.0.0.1.
 
+MODEL: h2o, or pplx
+h2o: H2O-Lightning-4B for its shim, h2o_lightning_shim.py: the routes of vLLM that the shim uses.
 The shim asks every question of a request on its own, all at once. Those about the same pictures are read together: their common text once, then the questions.
 A question for a box is a reading and a reply with four coordinates. Only these replies are served, always with temperature 0.
---log: a line of JSON for every answer"""
+pplx: pplx-decider-flash-v1.2 with the requests and the responses of the package of the model. The pictures are data: URLs.
+    POST /v1/decide: a request or a list of them. ?temperature=N: instead of that of the model
+    POST /v1/logits: a list of requests -> the logits of the options of every question
+--log: for h2o, a line of JSON for every answer"""
 import argparse
 from collections import OrderedDict
 import hashlib
@@ -14,16 +19,17 @@ import queue
 import sys
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
-from PIL import Image
 
 from models import MODELS
 
 sys.path.insert(1, str(Path(__file__).resolve().parent / "engine"))
 from boxes import Box, Follow, key_of
 from h2o import Language, Pictures, Prompts, log_softmax
-from vision import Tower
+import pplx
+from vision import Viewer
 
 NAME, CONTEXT = "h2oai/h2o-lightning-4b", 4096
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"                             # the answers that a question can have
@@ -50,15 +56,14 @@ class Reader:
         model = MODELS["h2o"]
         self.prompts = Prompts(model.local / "tokenizer.json")
         self.language = Language(self.prompts.pad, model.local / "model.gguf", model.build, CONTEXT)
-        self.open_tower = lambda: Tower(model.local / "vision.safetensors", model.build)
-        self.tower = self.open_tower()
         self.follow, self.forms = Follow(self.prompts.tokenizer), {}
         self.letters = {c: self.prompts.encode(c)[0] for c in LETTERS}
-        self.rows, self.done = OrderedDict(), OrderedDict()        # of the last pictures, of the last readings
+        self.done = OrderedDict()                                  # the last readings
         self.npu, self.lock, self.count = threading.Lock(), threading.Lock(), threading.Lock()
+        self.view = Viewer(model.local / "vision.safetensors", model.build, self.npu)
         self.coming, self.queue = 0, queue.Queue()                 # coming: requests whose question is not in the queue yet
         self.log = open(log, "a", encoding="utf-8") if log else None
-        self.stats = dict(image_seconds=0.0, image_npu_seconds=0.0, reads=0, groups=0, read_seconds=0.0, replies=0, reply_tokens=0, reply_runs=0, reply_seconds=0.0)
+        self.stats = dict(reads=0, groups=0, read_seconds=0.0, replies=0, reply_tokens=0, reply_runs=0, reply_seconds=0.0)
         threading.Thread(target=self.work, daemon=True).start()
 
     def add(self, **numbers):
@@ -66,32 +71,9 @@ class Reader:
             self.stats[name] += value
 
     def see(self, picture):
-        """The rows of a picture. The tower runs once for a picture and a size."""
-        *name, image = picture
-        name, size = tuple(name), tuple(name[1:])
+        """The rows of a picture"""
         with self.lock:
-            if name not in self.rows:
-                begin = time.perf_counter()
-                shown = np.asarray(image if image.size == size else image.resize(size, Image.Resampling.BICUBIC))
-                with self.npu:
-                    self.rows[name], ms = self.look(shown)
-                self.add(image_seconds=time.perf_counter() - begin, image_npu_seconds=ms / 1000)
-                while len(self.rows) > 4:
-                    self.rows.popitem(last=False)
-            return self.rows[name]
-
-    def look(self, image):
-        for attempt in range(3):
-            try:
-                if not self.tower:
-                    self.tower = self.open_tower()
-                return self.tower(image)
-            except RuntimeError as e:                              # the NPU: open it again
-                failed = e
-                if self.tower:
-                    self.tower.close()
-                    self.tower = None
-        raise failed
+            return self.view(picture)
 
     def ask(self, body, **more):
         """Lets work() answer it. Returns the item"""
@@ -237,11 +219,11 @@ class Reader:
         choice = dict(index=0, finish_reason=reason, message=dict(role="assistant", content=text), logprobs=None if steps is None else dict(content=steps))
         return dict(id="h2o", object="chat.completion", model=NAME, usage=self.usage(prompt, reply), choices=[choice])
 
-    def handle(self, path, body):
+    def handle(self, path, query, body):
         if path == "/health":
             return dict(status="ok")
         if path == "/stats":
-            return dict(self.stats, recovered=self.language.recovered)
+            return dict(self.stats, image_seconds=self.view.seconds, image_npu_seconds=self.view.npu_seconds, recovered=self.language.recovered)
         if path.startswith("/v1/models"):
             return dict(object="list", data=[dict(id=NAME, object="model", max_model_len=131072)])  # what the shim expects
         if path == "/tokenize":
@@ -254,6 +236,24 @@ class Reader:
         raise ValueError(f"there is no {path} here")
 
 
+class Decisions:
+    """The routes for pplx-decider-flash-v1.2"""
+    def __init__(self, log=None):
+        model = MODELS["pplx"]
+        self.decider, self.lock = pplx.Decider(model.local, model.build), threading.Lock()
+
+    def handle(self, path, query, body):
+        if path == "/health":
+            return dict(status="ok", model=MODELS["pplx"].name, max_length=pplx.CONTEXT)
+        if path == "/v1/decide":
+            with self.lock:
+                return self.decider.decide(body, *query.get("temperature", [])[:1])
+        if path == "/v1/logits":
+            with self.lock:
+                return self.decider.logits(body)
+        raise ValueError(f"there is no {path} here")
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version, disable_nagle_algorithm, reader = "HTTP/1.1", True, None
 
@@ -263,12 +263,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-            status, out = 200, self.reader.handle(self.path.split("?")[0], body)
+            url = urlsplit(self.path)
+            status, out = 200, self.reader.handle(url.path, parse_qs(url.query), body)
         except (ValueError, KeyError) as e:
-            status, out = 400, dict(error=dict(message=f"missing: {e}" if isinstance(e, KeyError) else str(e), code=400))
+            status = getattr(e, "status", 400)
+            out = dict(error=dict(type=type(e).__name__, message=f"missing: {e}" if isinstance(e, KeyError) else str(e), code=status))
         except Exception as e:
             logging.exception("request")
-            status, out = 500, dict(error=dict(message=f"{type(e).__name__}: {e}", code=500))
+            status, out = 500, dict(error=dict(type=type(e).__name__, message=f"{type(e).__name__}: {e}", code=500))
         data = json.dumps(out).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -285,12 +287,13 @@ class Server(ThreadingHTTPServer):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("model", nargs="?", choices=("h2o", "pplx"), default="h2o")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--log")
     args = p.parse_args()
     logging.basicConfig(format="%(asctime)s %(message)s")
     begin = time.perf_counter()
-    Handler.reader = Reader(args.log)
+    Handler.reader = (Decisions if args.model == "pplx" else Reader)(args.log)
     with Server(("127.0.0.1", args.port), Handler) as server:
         print(f"ready after {time.perf_counter() - begin:.1f} s: http://127.0.0.1:{args.port}", flush=True)
         try:

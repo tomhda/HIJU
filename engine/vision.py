@@ -1,9 +1,13 @@
-"""The vision tower of H2O-Lightning-4B on the NPU: a picture -> a row of 2,560 numbers for each token. npu/vision/passes.py describes the runs."""
+"""The vision tower of Qwen3.5-4B, with the weights of H2O-Lightning-4B or pplx-decider-flash-v1.2, on the NPU: a picture -> a row of 2,560 numbers for each token. npu/vision/passes.py describes the runs."""
+from collections import OrderedDict
+from contextlib import nullcontext
 import ctypes as c
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
+from PIL import Image
 from safetensors import safe_open
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,7 +134,7 @@ class Tower:
         if (run, units) not in self.codes:
             path = self.build / f"vision_{run}_{units}.bin"
             if not path.is_file():
-                raise ValueError(f"there are no instructions for this size. To make them: python build.py h2o {self.shape.width * 16}x{self.shape.height * 16}")
+                raise ValueError(f"there are no instructions for this size. To make them: python build.py {self.build.name} {self.shape.width * 16}x{self.shape.height * 16}")
             self.codes[run, units] = self._good(self.dll.vision_load(self.handle, str(path).encode()))
         return self.codes[run, units]
 
@@ -210,3 +214,42 @@ class Tower:
             self.b = self.c = self.weights = None
             self.dll.vision_close(self.handle)
             self.handle = None
+
+
+class Viewer:
+    """A tower that keeps the rows of the last pictures, and opens the NPU again after an error"""
+    def __init__(self, weights, build, npu=nullcontext()):
+        """npu: a lock for the time in which the tower runs"""
+        self.open, self.npu = lambda: Tower(weights, build), npu
+        self.tower, self.rows = self.open(), OrderedDict()
+        self.seconds = self.npu_seconds = 0.0                      # of all pictures
+
+    def __call__(self, picture):
+        """picture: (name, width, height, image). The tower runs once for a picture and a size."""
+        *name, image = picture
+        name, size = tuple(name), tuple(name[1:])
+        if name not in self.rows:
+            begin = time.perf_counter()
+            shown = np.asarray(image if image.size == size else image.resize(size, Image.Resampling.BICUBIC))
+            with self.npu:
+                self.rows[name], ms = self._look(shown)
+            self.seconds, self.npu_seconds = self.seconds + time.perf_counter() - begin, self.npu_seconds + ms / 1000
+            while len(self.rows) > 4:
+                self.rows.popitem(last=False)
+        return self.rows[name]
+
+    def _look(self, image):
+        for attempt in range(3):
+            try:
+                if not self.tower:
+                    self.tower = self.open()
+                return self.tower(image)
+            except RuntimeError as e:
+                failed = e
+                self.close()
+        raise failed
+
+    def close(self):
+        if self.tower:
+            self.tower.close()
+        self.tower = None

@@ -122,9 +122,14 @@ class Shape:
     rope_theta: float
     partial_rotary_factor: float
     q4_1_layers: int
+    two_way: bool = False                                          # the attention of a token sees the whole text: for models that only read
 
     engine, small_code, packed = "qwen35", True, True              # source file in engine/. small_code, packed: see npu/shape.py
-    kernels = (*(("qwen35/decode", f"decode{r}", f"-DROLE={r}", f"-DSTATE_WORDS={WORDS[r]}") for r in (0, 1)), ("qwen35/prefill", "prefill"))
+    decoder = (*(("qwen35/decode", f"decode{r}", f"-DROLE={r}", f"-DSTATE_WORDS={WORDS[r]}") for r in (0, 1)),)
+
+    @property
+    def kernels(self):
+        return *(() if self.two_way else self.decoder), ("qwen35/prefill", "prefill")
 
     def __post_init__(self):
         object.__setattr__(self, "layers", self.layers.replace(" ", ""))
@@ -137,10 +142,13 @@ class Shape:
 
     def streams(self, model):
         """graph, name of the stream, xclbin or None, arguments of the graph"""
-        yield "qwen35/decode_graph", "decode", "decode", "head"
-        yield "qwen35/decode_graph", "decode_no_head", None, "no_head"
-        yield "qwen35/decode_graph", "guess", None, "guess"
+        if not self.two_way:
+            yield "qwen35/decode_graph", "decode", "decode", "head"
+            yield "qwen35/decode_graph", "decode_no_head", None, "no_head"
+            yield "qwen35/decode_graph", "guess", None, "guess"
         for i, (name, arguments) in enumerate(PREFILL.items()):
+            if self.two_way and name in ("delta1", "delta2", "guess_in", "guess_keys"):
+                continue
             yield "qwen35/prefill_graph", f"prefill_{name}", None if i else "prefill", *arguments.split()
 
     def header(self, model):
@@ -149,6 +157,7 @@ class Shape:
         return f"""// configs/{model}.toml and npu/qwen35_shape.py, written by build.py
 #pragma once
 constexpr const char *kArchitecture = "{self.architecture}";
+constexpr bool kTwoWay = {str(self.two_way).lower()};                                  // whether the attention of a token sees the whole text
 constexpr int kLayers = {len(self.layers)}, kPeriods = {len(self.layers) // 4}, kDim = {self.hidden_size}, kFfn = {self.intermediate_size}, kVocab = {self.vocab_size};
 constexpr int kHeads = {self.num_attention_heads}, kKv = {self.num_key_value_heads}, kHead = {self.head_dim}, kRotated = {int(self.head_dim / 2 * self.partial_rotary_factor)};
 constexpr float kEps = {self.norm_eps!r}f;

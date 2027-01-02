@@ -1,6 +1,6 @@
 // Decoder for Qwen3.5-4B. The NPU computes all layers for a token, or for two that follow each other, in one run (npu/qwen35/decode.cc). The host packs the
 // keys and values for the later runs and computes the logits of the best tokens again. Another layer of the model (multi-token prediction) guesses the second
-// token of the next run. Prompts take 256 tokens at once (qwen35_prefill.h).
+// token of the next run. Prompts take 256 tokens at once (qwen35_prefill.h). A model with attention in two directions (kTwoWay) only reads: there is no decoder.
 #include "../npu/qwen35/layout.h"
 #include "common.h"
 #include <xrt/xrt_bo.h>
@@ -743,11 +743,14 @@ class Decoder {
 class Model {
  public:
   Model(const std::string& path, const std::string& kernels, int context, int threads, const std::string& guess)
-      : context_(context), threads_(with(context, threads)), memory_(path, guess), decoder_(memory_, kernels), prefill_(memory_, kernels) {}
+      : context_(context), threads_(with(context, threads)), memory_(path, guess), decoder_(kTwoWay ? nullptr : std::make_unique<Decoder>(memory_, kernels)), prefill_(memory_, kernels) {}
   int saved() const { return static_cast<int>(text_.size()); }     // the tokens in front of this position came from prompt()
-  int position() const { return decoder_.position; }
-  void reset() { text_.clear(), decoder_.shift = 0, decoder_.go_on(0), old_ = true; }
-  void restore() { decoder_.go_on(saved()), old_ = true; }
+  int position() const { return decoder().position; }
+  void reset() {
+    text_.clear(), old_ = true;
+    if (decoder_) decoder_->shift = 0, decoder_->go_on(0);
+  }
+  void restore() { decoder().go_on(saved()), old_ = true; }
   // Append tokens to the context, which has to be at saved(). behind: the token that comes next, or -1
   void prompt(const int* tokens, int count, int behind) {
     check(tokens, count);
@@ -762,22 +765,22 @@ class Model {
       prefill_.run(&job, 1);
       return 0;
     });
-    decoder_.go_on(saved()), old_ = true;
+    decoder().go_on(saved()), old_ = true;
   }
   void step(const int* tokens, int count, float* logits) {         // any number of tokens. logits: of the last one
     check(tokens, count);
     use([&] {
       states();
-      for (int i = 0, n; i < count; i += n) n = (count - i) % 2 ? 1 : 2, decoder_.step(tokens + i, n, i + n == count ? logits : nullptr);
+      for (int i = 0, n; i < count; i += n) n = (count - i) % 2 ? 1 : 2, decoder().step(tokens + i, n, i + n == count ? logits : nullptr);
       return 0;
     });
   }
   int follow(const int* tokens, int count, int* out, const Sampling& how) {
     for (const auto& [list, n] : {std::pair{how.seen, how.seen_count}, {how.banned, how.banned_count}}) valid(list, n);
     check(tokens, count);
-    return use([&] { return states(), decoder_.follow(tokens, count, out, how); });
+    return use([&] { return states(), decoder().follow(tokens, count, out, how); });
   }
-  int guess(int token) { return valid(&token, 1), use([&] { return decoder_.guess(token); }); }
+  int guess(int token) { return valid(&token, 1), use([&] { return decoder().guess(token); }); }
 
   // Questions behind common texts, and replies. They end the conversation when they use slot 0: reset() starts another one.
   void ask(const Prefill::Job* jobs, int count) {
@@ -789,9 +792,9 @@ class Model {
     use([&] { return prefill_.copy(from, to), 0; });
   }
   // The decoder goes on behind the `count` tokens of slot 0. place: of the next token in the text
-  void go_on(int count, int place) { use([&] { return prefill_.hand_over(decoder_), decoder_.shift = place - count, decoder_.go_on(count), old_ = false, 0; }); }
-  void next(const int* tokens, int count, float* rows) { check(tokens, count), use([&] { return decoder_.read(tokens, count, rows), 0; }); }
-  void drop() { use([&] { return decoder_.back(), 0; }); }
+  void go_on(int count, int place) { use([&] { return prefill_.hand_over(decoder()), decoder_->shift = place - count, decoder_->go_on(count), old_ = false, 0; }); }
+  void next(const int* tokens, int count, float* rows) { check(tokens, count), use([&] { return decoder().read(tokens, count, rows), 0; }); }
+  void drop() { use([&] { return decoder().back(), 0; }); }
   // The logits of some tokens, or with ids = null of the first `count`. x: an input of the output layer
   void logits(const float* x, const int* ids, int count, float* out) const {
 #pragma omp parallel for schedule(static) if (count > 1000)
@@ -799,6 +802,7 @@ class Model {
   }
 
  private:
+  Decoder& decoder() const { return require(decoder_ != nullptr, "this model gives no replies"), *decoder_; }
   template <class F> int use(F f) {                                // the NPU
     require(!failed_, "an NPU run failed before: open the engine again");
     failed_ = true;
@@ -818,13 +822,13 @@ class Model {
   void check(const int* tokens, int count) const { valid(tokens, count), require(position() + count <= context_, "context is full"); }
   void states() {                                                  // for the decoder, if those it has are old
     if (!old_) return;
-    if (saved()) prefill_.hand_over(decoder_);
-    else decoder_.clear_states();
+    if (saved()) prefill_.hand_over(decoder());
+    else decoder().clear_states();
     old_ = false;
   }
   int context_, threads_;
   Memory memory_;
-  Decoder decoder_;
+  std::unique_ptr<Decoder> decoder_;                               // or null: see kTwoWay
   Prefill prefill_;
   std::vector<int> text_;                                          // the tokens from prompt()
   bool old_ = true, failed_ = false;

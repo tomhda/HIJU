@@ -2,7 +2,7 @@
 
 [Usage](../README.md) · [Benchmarks](benchmarks.md) · [日本語](ja/how-it-works.md)
 
-This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b), [Qwen3.5-4B](#qwen35-4b) and [H2O-Lightning-4B](#h2o-lightning-4b) describe the differences with the other models.
+This page describes HIJU with LFM3-1.7B. [Qwen3-1.7B](#qwen3-17b), [Qwen3.5-4B](#qwen35-4b), [H2O-Lightning-4B](#h2o-lightning-4b) and [pplx-decider-flash-v1.2](#pplx-decider-flash-v12) describe the differences with the other models.
 
 ## Division of work
 
@@ -40,9 +40,11 @@ In decode, one NPU run is a complete forward pass for two consecutive tokens. In
 | [`engine/lfm3.py`](../engine/lfm3.py) | Python binding |
 | [`npu/qwen35/`](../npu/qwen35), [`npu/qwen35_shape.py`](../npu/qwen35_shape.py) | AIE2P kernels, data movement and instruction streams for Qwen3.5-4B |
 | [`engine/qwen35.cpp`](../engine/qwen35.cpp), [`engine/qwen35_prefill.h`](../engine/qwen35_prefill.h), [`engine/qwen35_weights.h`](../engine/qwen35_weights.h), [`engine/qwen35.py`](../engine/qwen35.py) | Host side and Python binding for Qwen3.5-4B |
-| [`npu/vision/`](../npu/vision), [`engine/vision.cpp`](../engine/vision.cpp), [`engine/vision.py`](../engine/vision.py) | NPU programs, host side and Python binding for the vision encoder of H2O-Lightning-4B |
-| [`engine/h2o.py`](../engine/h2o.py), [`engine/boxes.py`](../engine/boxes.py), [`serve.py`](../serve.py) | Several questions in one prefill, bounding boxes and the HTTP server for H2O-Lightning-4B |
-| [`convert.py`](../convert.py), [`engine/vision_weights.py`](../engine/vision_weights.py) | Quantization of H2O-Lightning-4B |
+| [`npu/vision/`](../npu/vision), [`engine/vision.cpp`](../engine/vision.cpp), [`engine/vision.py`](../engine/vision.py) | NPU programs, host side and Python binding for the vision encoder of the decision models |
+| [`engine/h2o.py`](../engine/h2o.py), [`engine/boxes.py`](../engine/boxes.py) | Several questions in one prefill and bounding boxes for H2O-Lightning-4B |
+| [`engine/pplx.py`](../engine/pplx.py) | Prompts and answers of pplx-decider-flash-v1.2 |
+| [`serve.py`](../serve.py) | HTTP server for the decision models |
+| [`convert.py`](../convert.py), [`engine/vision_weights.py`](../engine/vision_weights.py) | Quantization of the decision models |
 
 ## Decode
 
@@ -149,7 +151,7 @@ Two vertically adjacent cores form a pair, and each weight transfer serves 32 to
 | `vocab_size` | Multiple of 128, up to 161,280 | Multiple of 128, up to 184,320 |
 | Sliding window, convolution length | 256, 7 | – |
 
-The draft model requires the dimensions of LFM3-1.7B. The third architecture, `qwen35`, only accepts the dimensions of Qwen3.5-4B. [`configs/h2o.toml`](../configs/h2o.toml) uses it for the language model of H2O-Lightning-4B and lists the image sizes of the vision encoder under `[vision]`.
+The draft model requires the dimensions of LFM3-1.7B. The third architecture, `qwen35`, only accepts the dimensions of Qwen3.5-4B. [`configs/h2o.toml`](../configs/h2o.toml) and [`configs/pplx.toml`](../configs/pplx.toml) use it for the language models of H2O-Lightning-4B and pplx-decider-flash-v1.2, and list the image sizes of the vision encoder under `[vision]`. `two_way = true` selects [two-way attention](#two-way-attention).
 
 [`configs/qwen3-0.6b.toml`](../configs/qwen3-0.6b.toml) describes Qwen3-0.6B. The release has no prebuilt files for it: `download.py qwen3-0.6b` downloads the weights, and `build.py qwen3-0.6b` builds the kernels and `engine.dll`.
 
@@ -257,6 +259,20 @@ The shim requests a JSON object such as `{"bbox_2d": [120, 48, 310, 96]}` with c
 
 `convert.py` quantizes the language model to Q4_0 with llama.cpp and an importance matrix from 80 chunks of 512 tokens. The output projections of the Gated DeltaNets are Q5_K, and the small projections for their coefficients α and β are Q8_0.
 
+## pplx-decider-flash-v1.2
+
+[pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) is also based on Qwen3.5-4B. It answers a question with the probabilities of the possible answers. HIJU uses the same [vision encoder program](#vision-encoder) and [quantization](#quantization) as with H2O-Lightning-4B, and the [prefill of Qwen3.5-4B](#prefill-1).
+
+The questions of a request are in one prompt, each followed by a marker token. The last residual at a marker gives the logits of this question. The CPU multiplies it by the output layer of the model, a matrix of 255 × 2,560, one row per option. Nothing is generated, so HIJU does not load the decode program or the MTP layer.
+
+### Two-way attention
+
+In the 8 attention layers, every token attends to the whole request, including the tokens behind it. The 24 Gated DeltaNets only process the tokens from front to back.
+
+- The kernels are those of Qwen3.5-4B. They compare the positions of a query and a key to hide the keys behind the query. The CPU subtracts 8,192 from the positions of the keys in the description of a run, so all keys count as earlier ones.
+- An attention layer needs the keys and values of the whole request. All units of 256 tokens, up to 16, therefore take each step together, and the attention starts when the keys and values of the last unit are ready.
+- The result of every token depends on the whole request. Requests with the same state and image therefore share no prefix. Only the output of the vision encoder is reused, for the last four images.
+
 ## Context reuse
 
 `Engine.read()` compares its argument with the tokens in the context and processes only the tokens after the common prefix. If the context continues differently, the engine returns to the end of the previous `read()`.
@@ -294,7 +310,7 @@ In decode, the attention and its output projection are compared for one layer in
 
 If an error exceeds its limit or a run fails, `Engine` opens the NPU again, processes the tokens in the context again and repeats the call, up to twice. `Engine.recovered` counts these recoveries.
 
-In a test that shifted the weights of one pair of cores in decode, the first forward pass detected all 32 cases. After recovery, the next 24 tokens were identical to those without the error in every case. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the first run when all layers were affected. When only one layer was affected, it took 3 to 9 runs in three cases with LFM3-1.7B, and 28 and 38 runs in two cases with Qwen3-1.7B. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode, the projections of the short convolutions and the feed-forward blocks are not verified. With Qwen3.5-4B, the products and states of the Gated DeltaNets, the attention and the feed-forward blocks are not verified directly, and a recovery takes about 5 s. The same applies to the language model of H2O-Lightning-4B. The results of its vision encoder are not verified; only a failed run leads to a recovery. In prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
+In a test that shifted the weights of one pair of cores in decode, the first forward pass detected all 32 cases. After recovery, the next 24 tokens were identical to those without the error in every case. In a test that overwrote the keys and values in the memory of the NPU, the engine found the error in the first run when all layers were affected. When only one layer was affected, it took 3 to 9 runs in three cases with LFM3-1.7B, and 28 and 38 runs in two cases with Qwen3-1.7B. A recovery took 2.3 s, or 14 s after a timeout of the NPU. The verification adds 6% to the prefill time with 512 tokens and at most 2% with 128, 1,024 and 3,500 tokens. In decode, the projections of the short convolutions and the feed-forward blocks are not verified. With Qwen3.5-4B, the products and states of the Gated DeltaNets, the attention and the feed-forward blocks are not verified directly, and a recovery takes about 5 s. The same applies to the language models of H2O-Lightning-4B and pplx-decider-flash-v1.2. The results of the vision encoder are not verified; only a failed run leads to a recovery. In prefill with up to 64 tokens, the verified projection is the last matrix product of each NPU run; the other products of the run are not verified. In longer prompts, an error that affects a single pair and only tokens before the last 128 can remain undetected.
 
 ## Numerics
 

@@ -1,10 +1,10 @@
 """Build the NPU kernels, their instruction streams and engine.dll into build/.
 
 Usage: python build.py [MODEL] [npu] [engine] [archive]
-       python build.py h2o [vision] [WIDTHxHEIGHT...]
+       python build.py h2o|pplx [vision] [WIDTHxHEIGHT...]
 MODEL: the name of a file in configs/, for example qwen3 for Qwen3-1.7B, into build/qwen3/. Otherwise for LFM3-1.7B, into build/
 archive: the zip file with the built files for a release
-WIDTHxHEIGHT: only the instruction streams for pictures of this size, next to those for the sizes in configs/h2o.toml"""
+WIDTHxHEIGHT: only the instruction streams for pictures of this size, next to those for the sizes in the file in configs/"""
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from importlib.util import find_spec
